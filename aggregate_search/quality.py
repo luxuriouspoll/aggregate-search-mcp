@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import config
-from .providers.base import is_official_url, normalize_url, numeric_terms
+from .providers.base import normalize_url, numeric_terms, official_host
 
 _ZH_STOPWORDS = {
     "什么", "如何", "怎么", "是否", "一个", "一下", "最新", "今天", "近期",
@@ -74,21 +74,45 @@ def _evidence_hits(title: str, snippet: str, terms: list[str], numbers: set[str]
     return len(numbers) + text_hits
 
 
-def _relevant_items(query: str, items: list[dict]) -> list[dict]:
+def _partition_items(query: str, items: list[dict]) -> tuple[list[dict], list[dict]]:
+    """门禁只计匹配证据。展示保留全部页面，同组内维持原有的共识和排名顺序。"""
     terms = _query_terms(query)
     if not terms and _ZH_WORD.search(query):
         # 只有中文停用词时不走「无词项」或「纯数字」的后备分支。
-        return []
+        return [], items
     numbers = numeric_terms(query)
     relevant = []
+    full, partial, other = [], [], []
+    total = len(terms) + len(numbers)
+
+    def snippet_hits(entry: dict) -> tuple[int, int]:
+        snippet = entry.get("snippet", "").casefold()
+        numeric_hits = len(numbers & numeric_terms(snippet)) if numbers else 0
+        return numeric_hits, sum(term in snippet for term in terms)
+
     for item in items:
-        evidence = []
+        exact, some, remaining = [], [], []
         for entry in item.get("evidence") or [item]:
-            if not (terms or numbers) or _evidence_hits(entry.get("title", ""), entry.get("snippet", ""), terms, numbers):
-                evidence.append(entry)
+            hits = _evidence_hits(entry.get("title", ""), entry.get("snippet", ""), terms, numbers)
+            if hits == total:
+                exact.append(entry)
+            elif hits:
+                some.append(entry)
+            else:
+                remaining.append(entry)
+        # 同页标题往往相同。每档比较摘要本身的完整数字和词项命中数，同分保留上游顺序。
+        for group in (exact, some):
+            if len(group) > 1:
+                group.sort(key=snippet_hits, reverse=True)
+        evidence = exact + some
         if evidence:
             relevant.append({**item, "evidence": evidence})
-    return relevant
+            # 共享预算先分给每页的第一份摘录。保留其他摘要、来源和原始排名供复核。
+            bucket = full if exact else partial
+            bucket.append({**item, "evidence": evidence + remaining})
+        else:
+            other.append(item)
+    return relevant, full + partial + other
 
 
 @dataclass
@@ -104,7 +128,7 @@ class QualityReport:
         status = "本地门禁通过" if self.sufficient else "建议补充搜索"
         lines = [
             f"- 覆盖度判断：**{status}**（{self.confidence}）",
-            "- 指标: " + "；".join(f"{k}={v}" for k, v in self.metrics.items()),
+            "- 全量候选（展示截断前）: " + "；".join(f"{k}={v}" for k, v in self.metrics.items()),
         ]
         if self.reasons:
             lines.append("- 依据: " + "；".join(self.reasons))
@@ -125,24 +149,42 @@ def _effective_evidence_count(item: dict) -> int:
 
 
 def assess_quality(query: str, items: list[dict], errors: dict | None = None) -> QualityReport:
+    return rank_and_assess(query, items, errors)[1]
+
+
+def rank_and_assess(
+    query: str, items: list[dict], errors: dict | None = None,
+) -> tuple[list[dict], QualityReport]:
+    """在 total_results 截断前用同一次匹配决定展示顺序和全量覆盖度。"""
+    relevant, ranked = _partition_items(query, items)
+    return ranked, _coverage_report(query, relevant, bool(items), errors)
+
+
+def _coverage_report(query: str, relevant: list[dict], has_items: bool, errors: dict | None) -> QualityReport:
     settings = config.get_settings()
-    errors = errors or {}
-    relevant = _relevant_items(query, items)
     unique = len(relevant)
     counts = [_effective_evidence_count(item) for item in relevant]
     evidence_count = sum(counts)
     consensus = sum(count >= 2 for count in counts)
     strong_consensus = sum(count >= 3 for count in counts)
     sources = {entry.get("source") for item in relevant for entry in item["evidence"]} - {None, ""}
-    official_hits = sum(any(is_official_url(entry.get("url", item.get("url", "")), settings.OFFICIAL_SOURCE_DOMAINS)
-                            for entry in item["evidence"]) for item in relevant)
+    official_hosts = set()
+    official_hits = 0
+    for item in relevant:
+        hosts = {official_host(entry.get("url", item.get("url", "")), settings.OFFICIAL_SOURCE_DOMAINS)
+                 for entry in item["evidence"]}
+        hosts.discard("")
+        if hosts:
+            official_hits += 1
+            official_hosts.update(hosts)
     complex_query = is_complex_query(query)
     metrics = {
         "相关独立原始页面": unique,
         "有效证据": evidence_count,
         "多渠道命中同页数": consensus,
         "三渠道命中同页数": strong_consensus,
-        "官方一手来源": official_hits,
+        "官方域名页面": official_hits,
+        "官方主机数": len(official_hosts),
         "检索渠道数": len(sources),
         "复杂查询": "是" if complex_query else "否",
     }
@@ -160,10 +202,10 @@ def assess_quality(query: str, items: list[dict], errors: dict | None = None) ->
         and strong_consensus < settings.AUTO_MIN_CONSENSUS
         and official_hits < 1
     ):
-        gaps.append(f"复杂/时效性查询既无三渠道命中同页，也无官方一手来源（{strong_consensus} 个三源页面）")
-    if not relevant and items:
+        gaps.append(f"复杂/时效性查询的三渠道命中同页数不足（{strong_consensus}），且未命中官方域名")
+    if not relevant and has_items:
         gaps.append("返回内容与查询关键词匹配度低")
-    if not items:
+    if not has_items:
         gaps.append("没有可审核的搜索结果")
     if errors and len(sources) <= 1:
         gaps.append("部分搜索源失败且缺少其他来源交叉验证")
@@ -175,7 +217,7 @@ def assess_quality(query: str, items: list[dict], errors: dict | None = None) ->
         if consensus:
             reasons.append(f"有 {consensus} 个页面获得多个检索渠道交叉命中")
         if official_hits:
-            reasons.append(f"有 {official_hits} 个官方一手来源，可作为三渠道命中同页的补充证据")
+            reasons.append(f"{official_hits} 个相关页面命中官方域名规则，涉及 {len(official_hosts)} 个主机")
         return QualityReport(True, "覆盖度足够，待 Agent 语义复核", reasons, [], metrics)
 
     # 接近门槛但已有交叉证据时标为边界情况，由 Agent 决定是否值得花积分。

@@ -307,7 +307,7 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
         excerpts = item.get("excerpts") or []
         if not isinstance(excerpts, list):
             excerpts = []
-        snippet = "\n".join(str(part) for part in excerpts[:2])[:900]
+        snippet = brief("\n".join(str(part) for part in excerpts[:2]), 900)
         results.append(
             SearchResult(
                 source="parallel",

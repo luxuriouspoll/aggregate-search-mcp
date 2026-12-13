@@ -119,11 +119,13 @@ def log_event(event: dict) -> None:
 
 
 def read_events(days: int = 7) -> list[dict]:
-    since = datetime.now().astimezone() - timedelta(days=max(1, days))
+    now = datetime.now().astimezone()
+    # 超出 Python 日期表示范围的查询也只需读取已保留的记录。
+    since = now - timedelta(days=min(max(1, days), now.toordinal() - 1))
     events: list[dict] = []
     for path in (USAGE_LOG_FILE.with_name(USAGE_LOG_FILE.name + ".1"), USAGE_LOG_FILE):
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
         for line in lines:
@@ -220,14 +222,18 @@ def summarize(days: int = 7, recent: int = 10) -> str:
         ]
 
     if searches and recent > 0:
+        from .providers.base import redact
+
         lines.append(f"### 最近 {min(recent, len(searches))} 次搜索")
         for event in searches[-recent:]:
             used_keys = [c.get("p", "?") for c in event["calls"] if _used_key(c)]
+            # 旧记录写入时可能还没有配置当前凭据，展示前再脱敏一次。
+            preview = " ".join(redact(str(event.get("query", ""))).split())[:60]
             lines.append(
                 f"- {event.get('ts', '')[:19]} ｜ {event.get('mode', '?')} ｜ "
                 f"{event.get('elapsed_ms', 0) / 1000:.1f}s ｜ "
                 + ("key: " + ",".join(used_keys) if used_keys else "零 key")
-                + f" ｜ {str(event.get('query', ''))[:60]}"
+                + f" ｜ {preview}"
             )
     return "\n".join(lines)
 

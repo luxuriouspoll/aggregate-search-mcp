@@ -1,6 +1,9 @@
 """Bounded document presentation and GitHub repository README retrieval."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right, insort
+from collections.abc import Callable
+from functools import partial
 import math
+from operator import itemgetter
 import re
 from urllib.parse import urlsplit
 
@@ -11,13 +14,23 @@ from .providers.base import FetchResult, _DIGIT_PUNCTUATION, _NUMERIC_TOKEN, num
 from .quality import _query_terms
 
 
+def _contained(spans: list[tuple[int, int]], left: int, right: int) -> range:
+    """Indices of whole matches inside the window, never partial numeric tokens.
+
+    Each term's matches are non-overlapping, so both starts and ends are sorted.
+    """
+    first = bisect_left(spans, (left,))
+    stop = bisect_right(spans, right, lo=first, key=itemgetter(1))
+    return range(first, stop)
+
+
 def _uncovered(left: int, right: int, used: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Subtract already displayed intervals without duplicating overlap characters."""
+    """Subtract sorted, non-overlapping intervals already shown to the reader."""
     pieces = []
     cursor = left
-    for used_left, used_right in sorted(used):
-        if used_right <= cursor:
-            continue
+    first = bisect_right(used, left, key=itemgetter(1))
+    for i in range(first, len(used)):
+        used_left, used_right = used[i]
         if used_left >= right:
             break
         if used_left > cursor:
@@ -30,13 +43,22 @@ def _uncovered(left: int, right: int, used: list[tuple[int, int]]) -> list[tuple
 
 def document_page(content: str, start: int, focus: str, limit: int) -> str:
     """Offsets are Python character indices in the cached, redacted document."""
+    return prepare_document(content, start, focus)(limit)
+
+
+def prepare_document(content: str, start: int, focus: str) -> Callable[[int], str]:
+    """Score a focused document only once, even if the response needs a smaller slice."""
     total = len(content)
-    if start >= total:
-        return f"原文共 {total} 字符，start_index={start} 已到末尾。"
-    if not focus.strip():
+
+    def sequential(limit: int) -> str:
+        if start >= total:
+            return f"原文共 {total} 字符，start_index={start} 已到末尾。"
         end = min(total, start + limit)
         hint = f"\n继续阅读请传 start_index={end}" if end < total else "\n已到缓存正文末尾。"
         return f"原文区间 [{start}, {end}) / 已获取正文 {total} 字符\n\n{content[start:end]}{hint}"
+
+    if start >= total or not focus.strip():
+        return sequential
     # Scan headings across the entire document, including text before start.
     headings = list(re.finditer(r"(?m)^ {0,3}#{1,6}[ \t]+[^\r\n]*", content))
     heading_offsets = [match.start() for match in headings]
@@ -56,20 +78,22 @@ def document_page(content: str, start: int, focus: str, limit: int) -> str:
             hits[term] = [match.span() for match in re.finditer(re.escape(term), content, re.I)]
     blocks = []
     frequencies = []
+    last_heading = None
     for left, right in zip(boundaries, boundaries[1:]):
         for offset in range(max(left, start), right, 1920):
             end = min(offset + 2000, right)
             heading_index = bisect_right(heading_offsets, offset) - 1
-            heading = headings[heading_index].group() if heading_index >= 0 else ""
-            text = (heading + "\n" + content[offset:end]).casefold()
-            heading_numbers = numeric_terms(heading)
-            counts = {}
-            for term in terms:
-                body_count = sum(offset <= a and b <= end for a, b in hits[term])
-                heading_count = int(term in heading_numbers) if term in numbers else heading.casefold().count(term)
-                counts[term] = body_count + heading_count
+            if heading_index != last_heading:
+                heading = headings[heading_index].group() if heading_index >= 0 else ""
+                heading_numbers = numeric_terms(heading)
+                heading = heading.casefold()
+                heading_counts = {term: int(term in heading_numbers) if term in numbers else heading.count(term)
+                                  for term in terms}
+                last_heading = heading_index
+            counts = {term: len(_contained(spans, offset, end)) + heading_counts[term]
+                      for term, spans in hits.items()}
             frequencies.append(counts)
-            blocks.append((offset, end, len(text)))
+            blocks.append((offset, end, len(heading) + 1 + len(content[offset:end].casefold())))
             if end == right:
                 break
     weights = {term: math.log(1 + len(blocks)/(1 + sum(row[term] > 0 for row in frequencies)))
@@ -80,30 +104,53 @@ def document_page(content: str, start: int, focus: str, limit: int) -> str:
         if score:
             scored.append((score, left, right))
     if not scored:
-        return "未匹配 focus，按原文顺序展示。\n" + document_page(content, start, "", limit)
+        return lambda limit: "未匹配 focus，按原文顺序展示。\n" + sequential(limit)
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return partial(_focused_page, content, scored, hits)
+
+
+def _focused_page(content, scored, hits, limit: int) -> str:
+    total = len(content)
     selected = []
     used = []
     remaining = limit
-    for _, left, right in sorted(scored, key=lambda row: (-row[0], row[1])):
+    last_score = None
+    # As on sequential pages, the first range is metadata. Reserve enough space
+    # for each additional label (its end offset may grow as ranges are joined).
+    label_cost = len(f"\n\n原文区间 [{total}, {total})\n")
+    for score, left, right in scored:
         if remaining <= 0:
             break
         for left, right in _uncovered(left, right, used):
+            if selected and score == last_score and selected[-1][1] == left and right - left <= remaining:
+                selected[-1] = (selected[-1][0], right)
+                insort(used, (left, right))
+                remaining -= right - left
+                continue
+            if selected:
+                remaining -= label_cost
+                if remaining <= 0:
+                    break
             if right - left > remaining:
-                anchors = sorted((a, b) for spans in hits.values() for a, b in spans
-                                 if left <= a and b <= right and b - a <= remaining)
-                if anchors:
-                    anchor_start, anchor_end = anchors[0]
+                local = [spans[i] for spans in hits.values() for i in _contained(spans, left, right)]
+                anchor = min(((a, b) for a, b in local if b - a <= remaining), default=None)
+                if anchor:
+                    anchor_start, anchor_end = anchor
                     context = min(80, max(0, (remaining - (anchor_end - anchor_start)) // 2))
                     left = max(left, anchor_start - context)
+                elif selected and local:
+                    # A leftover fragment of a number (e.g. "4" from "429") is misleading.
+                    break
             end = min(right, left + remaining)
             if end <= left:
                 break
-            selected.append(f"原文区间 [{left}, {end})\n{content[left:end]}")
-            used.append((left, end))
+            selected.append((left, end))
+            insort(used, (left, end))
+            last_score = score
             remaining -= end - left
     return (f"聚焦摘录 / 已获取正文 {total} 字符；命中 {len(scored)} 个候选片段，"
             f"展示 {len(selected)} 个去重区间；可用 start_index 查看原文上下文。\n\n"
-            + "\n\n".join(selected))
+            + "\n\n".join(f"原文区间 [{a}, {b})\n{content[a:b]}" for a, b in selected))
 
 
 def github_repository(url: str) -> tuple[str, str] | None:

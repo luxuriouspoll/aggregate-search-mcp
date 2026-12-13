@@ -69,7 +69,7 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
             source="youcom",
             url=url,
             title=text_of(item.get("title")),
-            snippet=_snippets(item)[:900],
+            snippet=brief(_snippets(item), 900),
             rank=len(results),
             dates=date_metadata(page_age=item.get("page_age"), source_date=item.get("date")),
         ))

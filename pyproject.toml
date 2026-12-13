@@ -1,7 +1,7 @@
 [project]
 name = "aggregate-search-mcp"
 dynamic = ["version"]
-description = "免费优先的多源聚合联网搜索 MCP：集成 19 家国内外搜索源，支持零 Key 匿名起跑、覆盖度门禁自动补搜、多 Key 轮换防超支、跨源去重与正文抓取"
+description = "免费优先的多源聚合联网搜索 MCP，集成 21 家国内外搜索与抓取通道，支持匿名检索、按需补搜、多 Key 轮换、批量抓取和响应预算"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,8 +17,11 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.2.0,<2",  # 2.x 把 FastMCP 改名为 MCPServer，v1 API 最稳定、文档最全
-    "httpx>=0.27",
+    "httpx[socks]>=0.28",  # 支持系统代理和 SEARCH_PROXY 中的 socks5 / socks5h
 ]
+
+[project.optional-dependencies]
+tokens = ["tiktoken>=0.9,<1"]
 
 [project.urls]
 Homepage = "https://github.com/luxuriouspoll/aggregate-search-mcp"

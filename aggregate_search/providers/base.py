@@ -81,7 +81,8 @@ def redact(text: str) -> str:
     """
     if not text:
         return text
-    out = text
+    # 上游 JSON 可能含孤立的 UTF-16 代理码点，不能让它使整份 MCP 文本无法编码。
+    out = re.sub(r"[\ud800-\udfff]", "\ufffd", text) if not text.isascii() else text
     for secret in config.redaction_secrets():
         out = out.replace(secret, "***")
     # 网址里 // 和 @ 之间的账号口令部分（代理地址、自建实例地址都可能带）
@@ -309,7 +310,7 @@ def _url_parts(url: str) -> tuple[SplitResult, str] | None:
     return (parts, host) if host else None
 
 
-def _host_in_domains(host: str, domains: Iterable[str]) -> bool:
+def host_in_domains(host: str, domains: Iterable[str]) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in domains)
 
 
@@ -324,10 +325,12 @@ def normalized_urls(url: str) -> tuple[str, str]:
     host = f"[{hostname}]" if ":" in hostname else hostname
     if port is not None and port != _DEFAULT_PORTS.get(scheme):
         host = f"{host}:{port}"
+    # Python 文档的 highlight 仅改变高亮显示，其他站点或路径可能用它选择内容。
+    python_doc = host == "docs.python.org" and parts.path.endswith(".html")
     pairs = [
         (k, v)
         for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if not _TRACKING_KEY.match(k)
+        if not _TRACKING_KEY.match(k) and not (python_doc and k == "highlight")
     ]
     pairs.sort()
     path = parts.path.rstrip("/") or "/"
@@ -367,13 +370,18 @@ def _reciprocal_rank_score(sources: list[str], ranks: dict[str, int]) -> float:
 
 
 def is_official_url(url: str, domains: Iterable[str] | None = None) -> bool:
-    """这个网址是不是官方一手来源（政策站点、官方文档等）。"""
+    return bool(official_host(url, domains))
+
+
+def official_host(url: str, domains: Iterable[str] | None = None) -> str:
+    """返回匹配官方域名规则的规范主机名。主机匹配不能认证页面作者。"""
     parsed = _url_parts(url)
     if parsed is None:
-        return False
+        return ""
     if domains is None:
         domains = config.get_settings().OFFICIAL_SOURCE_DOMAINS
-    return _host_in_domains(parsed[1], (host for raw in domains if (host := _hostname(raw))))
+    configured = (host for raw in domains if (host := _hostname(raw)))
+    return parsed[1] if host_in_domains(parsed[1], configured) else ""
 
 
 # 官方一手来源的等效来源数。取 1.2 的效果：
@@ -686,7 +694,7 @@ _TIME_ALIASES: dict[str, str] = {
 _WINDOW_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
 
 # 仅支持站点参数的厂商；是否支持原生时间是另一个独立的能力。
-NATIVE_DOMAIN_PROVIDERS = frozenset({"tavily", "exa", "perplexity"})
+NATIVE_DOMAIN_PROVIDERS = frozenset({"tavily", "exa", "perplexity", "linkup", "tinyfish"})
 MAX_DOMAINS = 20
 
 _NATIVE_TIME = {
@@ -699,8 +707,16 @@ _NATIVE_TIME = {
     "searxng": dict(zip(_WINDOW_DAYS, _WINDOW_DAYS)),
 }
 
-_FILTERS: contextvars.ContextVar[tuple[str, tuple[str, ...], datetime | None]] = contextvars.ContextVar(
-    "aggregate_search_filters", default=("", (), None)
+@dataclass(frozen=True)
+class _SearchFilters:
+    time_range: str = ""
+    domains: tuple[str, ...] = ()
+    as_of: datetime | None = None
+    exclude_domains: tuple[str, ...] = ()
+
+
+_FILTERS: contextvars.ContextVar[_SearchFilters] = contextvars.ContextVar(
+    "aggregate_search_filters", default=_SearchFilters()
 )
 
 
@@ -736,10 +752,11 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def set_filters(time_range: str | None = "", domains=None, as_of: datetime | None = None):
+def set_filters(time_range: str | None = "", domains=None, as_of: datetime | None = None, exclude_domains=None):
     """设置本次调用生效的过滤条件，返回 token（供 reset_filters 还原）。"""
     anchor = _utc(as_of) if as_of is not None else datetime.now(timezone.utc)
-    return _FILTERS.set((normalize_time_range(time_range), normalize_domains(domains), anchor))
+    return _FILTERS.set(_SearchFilters(normalize_time_range(time_range), normalize_domains(domains),
+                                       anchor, normalize_domains(exclude_domains)))
 
 
 def reset_filters(token) -> None:
@@ -748,12 +765,12 @@ def reset_filters(token) -> None:
 
 def current_filters() -> tuple[str, tuple[str, ...]]:
     """当前生效的过滤条件：('week', ('example.com',))。"""
-    time_range, domains, _ = _FILTERS.get()
-    return time_range, domains
+    filters = _FILTERS.get()
+    return filters.time_range, filters.domains
 
 
 def current_search_as_of() -> datetime:
-    return _FILTERS.get()[2] or datetime.now(timezone.utc)
+    return _FILTERS.get().as_of or datetime.now(timezone.utc)
 
 
 def wants_time(key: str) -> str | int:
@@ -761,14 +778,20 @@ def wants_time(key: str) -> str | int:
     time_range = current_filters()[0]
     if not time_range:
         return ""
-    if key == "exa":
-        # Exa 只用作粗筛：纯日期在窗口边界的语义由本地过滤决定。
+    if key == "tinyfish":
+        return _WINDOW_DAYS[time_range] * 24 * 60
+    if key in ("exa", "linkup"):
+        # 上游仅按日期粗筛，窗口边界由本地的发布时间校验决定。
         return (current_search_as_of() - timedelta(days=_WINDOW_DAYS[time_range])).date().isoformat()
     return _NATIVE_TIME.get(key, {}).get(time_range, "")
 
 
 def wants_domains() -> tuple[str, ...]:
     return current_filters()[1]
+
+
+def wants_excluded_domains() -> tuple[str, ...]:
+    return _FILTERS.get().exclude_domains
 
 
 def query_with_sites(query: str) -> str:
@@ -826,6 +849,7 @@ def filter_results(
     time_window: str | None,
     domains: Iterable[str] | None,
     as_of: datetime,
+    exclude_domains: Iterable[str] | None = None,
 ) -> list[SearchResult]:
     """逐条按站点及时间验收，保序且不改写证据；未知、未来时间不通过。
 
@@ -834,6 +858,7 @@ def filter_results(
     """
     has_domains = bool(domains)
     sites = normalize_domains(domains)
+    excluded = normalize_domains(exclude_domains)
     days = _WINDOW_DAYS.get(normalize_time_range(time_window))
     if (has_domains and not sites) or (time_window and not days):
         return []
@@ -842,7 +867,9 @@ def filter_results(
     out: list[SearchResult] = []
     for result in source_results:
         parsed_url = _url_parts(text_of(result.url))
-        if parsed_url is None or (sites and not _host_in_domains(parsed_url[1], sites)):
+        if parsed_url is None or (sites and not host_in_domains(parsed_url[1], sites)):
+            continue
+        if excluded and host_in_domains(parsed_url[1], excluded):
             continue
         if days:
             timestamp = _parse_publication_date(result.published)

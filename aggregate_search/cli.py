@@ -5,8 +5,9 @@
     aggregate-search path           显示配置目录位置
     aggregate-search status         查看各家 key、冷却与用量
     aggregate-search reset-cooldown 厂商 [--apply]  预览或清除该厂商的本地账号冷却
-    aggregate-search search 关键词   直接搜一次（--mode / --region / --providers / --time-range / --domains）
+    aggregate-search search 关键词   直接搜一次（--mode / --region / --providers / --time-range / --domains / --exclude-domains / --exa-search-type）
     aggregate-search fetch URL      抓取网页正文
+    aggregate-search fetch-batch URL ...   并发抓取 1 至 8 个网址（--provider / --focus / --free-only）
     aggregate-search check          发出真实请求，检查启用的搜索通道
     aggregate-search usage [天数]    查看本地使用记录汇总
     aggregate-search selftest       离线自测（不联网、不读取也不改动你的配置）
@@ -91,7 +92,7 @@ def cmd_init(source: str | None) -> int:
     print()
     print("接下来：")
     print(f"  1. 用记事本等编辑器打开 {env_file}，把要用的厂商那一行去掉开头的 # 并填入 key")
-    print("     （一个 key 都不填也能用：Parallel / Keenable / AnySearch 匿名免费）")
+    print("     （不填 key 也能用 Keenable / Parallel / AnySearch 匿名搜索）")
     print("  2. 运行 aggregate-search status 确认哪些厂商已启用")
     print("  3. 保存后下一次工具调用即使用新的运行配置；监听和目录等启动配置需重启")
     return 0
@@ -148,17 +149,20 @@ def cmd_usage(days: int) -> int:
 def cmd_search(args: argparse.Namespace) -> int:
     from .server import web_search
 
-    providers = [p for p in (args.providers or "").replace("，", ",").split(",") if p.strip()]
-    domains = [d for d in (args.domains or "").replace("，", ",").split(",") if d.strip()]
+    def options(value):
+        return [item.strip() for item in (value or "").replace("，", ",").split(",") if item.strip()] or None
+
     text = asyncio.run(_run_once(web_search(
         " ".join(args.query),
         max_results=args.max,
-        providers=providers or None,
+        providers=options(args.providers),
         total_results=args.total,
         search_mode=args.mode,
         region=args.region,
         time_range=args.time_range,
-        domains=domains or None,
+        domains=options(args.domains),
+        exclude_domains=options(args.exclude_domains),
+        exa_search_type=args.exa_search_type,
     )))
     print(text)
     return 0
@@ -192,6 +196,9 @@ async def _check_channels(query: str) -> int:
         run_search,
     )
 
+    if config.contains_credential(query):
+        print("测试查询中包含本机凭据，已停止，未发出请求。", file=sys.stderr)
+        return 2
     enabled = enabled_search_providers()
     free = config.force_anonymous()
     anonymous = [n for n in config.get_settings().FREE_PROVIDERS if n in REGISTRY and can_anonymous(n)]
@@ -323,12 +330,20 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--time-range", dest="time_range",
                    help="只要最近一段时间的结果：day / week / month / year（也认 24h、7d、本月）")
     p.add_argument("--domains", help="只在这些站点里搜，逗号分隔，如 docs.python.org,github.com")
+    p.add_argument("--exclude-domains", help="排除这些站点和子域名，逗号分隔，最多 20 个")
+    p.add_argument("--exa-search-type", choices=("lite", "auto"), help="本次 Exa 的检索类型，不触发额外调用")
 
     p = sub.add_parser("fetch", help="抓取网页正文")
     p.add_argument("url")
     p.add_argument("backend", nargs="?", default="", help="可选，指定抓取后端")
     p.add_argument("--start-index", type=int, default=0, help="从原文字符位置续读，默认 0")
     p.add_argument("--focus", default="", help="按关键词筛选相关段落")
+
+    p = sub.add_parser("fetch-batch", help="并发抓取 1 至 8 个网址，共享总时限和账号调用上限")
+    p.add_argument("urls", nargs="+", help="网址，按输入顺序返回")
+    p.add_argument("--provider", help="只使用指定抓取后端")
+    p.add_argument("--focus", default="", help="所有页面使用的聚焦关键词")
+    p.add_argument("--free-only", action="store_true", help="整批只走匿名通道")
 
     p = sub.add_parser("check", help="让每家各发一次真实请求，检查连通性")
     p.add_argument("query", nargs="*", help="测试用的关键词")
@@ -359,6 +374,9 @@ def main(argv: list[str] | None = None) -> None:
 
     args = build_parser(private_errors=argv[0] == "reset-cooldown").parse_args(argv)
     command = args.command
+    if command in ("search", "fetch", "fetch-batch", "check"):
+        from .config import prepare_proxy_env
+        prepare_proxy_env()
     if command == "init":
         code = cmd_init(args.source)
     elif command == "path":
@@ -373,6 +391,15 @@ def main(argv: list[str] | None = None) -> None:
         code = cmd_search(args)
     elif command == "fetch":
         code = cmd_fetch(args.url, args.backend, args.start_index, args.focus)
+    elif command == "fetch-batch":
+        from .server import web_fetch_batch
+        if len(args.urls) > 8:
+            print("fetch-batch 最多支持 8 个网址。", file=sys.stderr)
+            sys.exit(2)
+        print(asyncio.run(_run_once(web_fetch_batch(
+            args.urls, provider=args.provider, focus=args.focus, free_only=args.free_only,
+        ))))
+        code = 0
     elif command == "check":
         code = cmd_check(" ".join(args.query) or "Python 3.13 新特性")
     elif command == "selftest":

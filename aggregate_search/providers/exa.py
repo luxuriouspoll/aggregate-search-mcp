@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import httpx
 
+from .. import config
 from .base import (
     FetchResult,
     ProviderError,
@@ -19,6 +20,7 @@ from .base import (
     post_json,
     text_of,
     wants_domains,
+    wants_excluded_domains,
     wants_time,
 )
 
@@ -30,7 +32,7 @@ def _exa_payload(query: str, max_results: int) -> dict:
     payload = {
         "query": query,
         "numResults": min(max_results, 25),
-        "type": "auto",
+        "type": config.get_settings().EXA_SEARCH_TYPE,
         "contents": {"highlights": True},
     }
     start = wants_time("exa")          # 绝对日期，形如 2026-11-19
@@ -39,6 +41,9 @@ def _exa_payload(query: str, max_results: int) -> dict:
     domains = wants_domains()
     if domains:
         payload["includeDomains"] = list(domains[:20])
+    elif excluded := wants_excluded_domains():
+        # 同时有包含和排除条件时，优先下推包含条件，排除交给本地过滤。
+        payload["excludeDomains"] = list(excluded)
     return payload
 
 
@@ -63,7 +68,7 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
                 source="exa",
                 url=text_of(item.get("url")),
                 title=text_of(item.get("title")),
-                snippet=snippet[:600],
+                snippet=brief(snippet, 600),
                 rank=i,
                 published=text_of(item.get("publishedDate")),
             )

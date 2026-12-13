@@ -1,142 +1,196 @@
 # aggregate-search 使用指南
 
-适用于 **v0.5.4**。本指南从升级或安装开始，走到在 MCP 客户端里完成第一次搜索与长文阅读。想先看项目原理、支持的厂商和完整配置，见 [项目介绍（README）](../README.md)。
+第一次使用可从下方安装开始。已用旧版的用户可以保留 MCP 注册项、配置和本地用量记录，直接更新程序。完整参数见 [项目介绍](../README.md)。
 
-## 1. 已有 0.5.0：不删旧 MCP，就地升级
+本指南适用于 **v0.6.0**，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
 
-这套步骤同样适用于从 0.5.1 ~ 0.5.3 升级。
+<a id="1-已有-050不删旧-mcp就地升级"></a>
 
-如果客户端已经把启动命令设成 `aggregate-search`，**保留原来的 MCP 注册项**。升级只替换程序，不需要重新填 Key，也不要删除 `.env`、`keys.json`、`state.db` 或 `usage.jsonl`。
+## 1. 安装与就地升级
 
-1. 在 ZCode 等客户端里停用或断开 `aggregate-search`。Windows 上如果断开后仍占用文件，退出使用这个 MCP 的客户端再升级；远程 HTTP 常驻实例则要停掉实际的服务进程。
-2. 在 PowerShell 进入**已更新到 0.5.4 的本地仓库根目录**（里面有 `pyproject.toml`）。把下面示例路径换成你自己的：
+准备 Python 3.10 及以上版本和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。下表每次**只选一条命令**。源码安装需在当前源码根目录执行，该目录中应有 `pyproject.toml` 和 `aggregate_search`。
 
-   ```powershell
-   Set-Location 'D:\projects\aggregate-search-mcp'
-   uv tool install --force --reinstall .
-   ```
+**已有安装时**，先断开使用这个程序的 MCP 客户端，停止对应的 HTTP 服务。Windows 仍提示文件被占用时，退出相关客户端再试。保留现有 `.env`、`keys.json`、`state.db` 和使用记录。需要备份时，先停掉共享同一配置目录的所有实例，再把整个目录复制到仓库之外的私有位置。
 
-   如果不使用本地源码，而是直接安装 GitHub 上的发布版，用下面这条替代（不要两条都执行；想跟随开发主分支可把 `@v0.5.4` 换成 `@master`）：
+| 目标 | PowerShell 或终端命令 |
+|---|---|
+| 首次安装本地源码 | `uv tool install .` |
+| 用本地源码更新已有 uv 工具 | `uv tool install --force --reinstall .` |
+| 首次安装 v0.6.0 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'` |
+| 将已有 uv 工具更新到 v0.6.0 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'` |
 
-   ```powershell
-   uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.5.4'
-   ```
+首次使用 `uv tool` 时，运行 `uv tool update-shell`，然后**新开终端**，让 `PATH` 生效。若原来用 pipx 或独立虚拟环境管理程序，建议继续用原工具更新，避免多个入口指向不同版本。
 
-3. **先在终端验收，再回客户端重连原来的注册项**：
-
-   ```powershell
-   aggregate-search --version
-   aggregate-search path
-   aggregate-search selftest
-   aggregate-search status
-   ```
-
-   该版本应打印 `aggregate-search 0.5.4`；`path` 应是原来的配置目录；`selftest` 应全部通过；`status` 用来确认原配置仍被读取，并查看厂商、用量、硬锁、预算和代理模式。`selftest` 不联网也不读真实配置；`status` 不向厂商发请求，但可能在本地初始化或迁移状态库。
-
-> **什么时候才需要改 MCP 注册项？** 如果旧命令是 `uvx`，它不会使用刚装好的 `aggregate-search`：可以更新原有 `uvx` 指向的 Git 版本，或直接把原注册项改成 `aggregate-search`。如果客户端写死了旧虚拟环境的路径，也只需把命令改为新版入口；无需先删再建。Windows 用 `where.exe aggregate-search` 查看程序路径。使用 `pipx` 或自建虚拟环境安装过的，优先用原安装工具更新，避免 PATH 上同时出现两个版本。
-
-**想备份的话**：先停用所有指向同一配置目录的实例，再把 `aggregate-search path` 显示的目录整个复制到用户私有目录（不要复制进 Git 仓库）。同一目录中的 SQLite 文件要一起保留，别只挑一个 `state.db` 复制。若客户端设置了自定义 `AGGREGATE_SEARCH_HOME`，以该客户端实际使用的目录为准。
-
-## 2. 从未安装：先让命令可用
-
-使用 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在 PowerShell 或终端先装好命令并写入系统 `PATH`：
-
-```powershell
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.5.4'
-uv tool update-shell
-```
-
-> **必看防坑（尤其是 Windows 首次用 `uv` 装工具）**：`uv` 默认把命令装在 `%USERPROFILE%\.local\bin`（macOS / Linux 为 `~/.local/bin`），首次安装往往不在系统 `PATH` 里，直接运行会报“无法将‘aggregate-search’项识别为 cmdlet…”。跑完 `uv tool update-shell` 后，**关掉当前终端并新开一个窗口**（不想关窗口可临时运行 `$env:PATH = "$HOME\.local\bin;$env:PATH"`），再继续执行初始化与自检：
+在新终端中完成本地检查。确认版本号为 `0.6.0`。
 
 ```powershell
 aggregate-search --version
 aggregate-search init
+aggregate-search path
 aggregate-search selftest
 aggregate-search status
 ```
 
-也可以克隆仓库，在根目录执行 `uv tool install .`。`init` 会创建配置模板，不会覆盖旧 `.env`。不知道配置在哪里就运行 `aggregate-search path`。**第一次使用不用申请 API Key**，先试匿名源即可。
+- `init` 生成配置模板，保留已有配置。更新程序后如需新选项，可对照 [当前源码模板](../aggregate_search/templates/env.example) 手动添加。旧配置里已写明的厂商顺序仍会生效。
+- `path` 显示当前进程的配置目录，默认是 `~/.aggregate-search`。升级后核对目录是否与原来相同。
+- `selftest` 用临时配置离线自测。`status` 不向厂商请求数据，但会读取本地配置，可能初始化或迁移状态库。
+- 执行 `aggregate-search fetch-batch --help`。能看到 `--provider`、`--focus` 和 `--free-only` 即可继续。若报未知命令，检查安装来源和程序路径。
 
-## 3. 接入任意 MCP 客户端（ZCode / Codex / dsh / Claude Code / Cursor 等）
+## 2. 接入 MCP 客户端
 
-本服务基于标准 MCP 协议，所有支持 MCP 的 Agent 都能直接共用同一份 `~/.aggregate-search` 配置与额度账本。本机使用 **stdio**：在客户端的 MCP 服务管理里新增一项（已有项就复用），把以下三项填好：
+在 Codex、ZCode、DeepSeek Harness、Claude Code、Cursor 等客户端里选择 **stdio**。服务名称和启动命令都填 `aggregate-search`，启动参数留空。客户端会启动本地进程，无需手动运行服务，也无需把厂商 Key 填入对话。不同客户端的配置写法和可选的 Streamable HTTP 传输见 [接入 MCP 客户端](../README.md#接入-mcp-客户端)。
 
-| 字段 | 值 |
-|---|---|
-| 名称 | `aggregate-search` |
-| 启动命令 | `aggregate-search` |
-| 启动参数 | 留空 |
+已有注册项的用户重连即可。如果启动命令是固定版本的 `uvx`，或路径指向旧虚拟环境，请将该项改为新装的 `aggregate-search` 入口。Windows 可用 `where.exe aggregate-search` 查路径，macOS / Linux 可用 `command -v aggregate-search`。客户端一直找不到命令时，完全退出重开，或填写查到的绝对路径。
 
-如果客户端在执行 `uv tool update-shell` 之前就已经打开，它缓存的还是旧 `PATH`：要么完全退出重开客户端，要么把启动命令直接填成 `where.exe aggregate-search`（macOS / Linux 用 `which aggregate-search`）查到的完整绝对路径。配置文件写法可参照 README 中的 [Codex](../README.md#codex)、[DeepSeek Harness（dsh）](../README.md#deepseek-harnessdsh)、[ZCode](../README.md#zcode) 或 [通用 MCP 示例](../README.md#通用写法claude-desktopcursorclinewindsurf-等)。本机 stdio **不用手工先启动服务器**，客户端会按需拉起进程；跨机器或容器访问再考虑 [Streamable HTTP](../README.md#可选-http-传输)。
+重连后检查工具列表，再调用 `web_status`，核对这个常驻进程的配置目录、匿名模式、可用通道、限额和抓取顺序。终端里的 `aggregate-search status` 每次启动新进程，可能与客户端继承的环境不同。
 
-重连后，在工具列表里应该看到：
+## 3. 第一次匿名搜索与原文阅读
 
-| 工具 | 用来做什么 |
-|---|---|
-| `web_search` | 搜多家来源，合并同一页面与近似转载，按共享预算输出带出处的证据 |
-| `web_fetch` | 阅读指定网页正文（支持 `start_index` 分段续读、`focus` 聚焦定位与 GitHub README 直取） |
-| `web_status` | 查看已启用厂商、代理、限额、冷却状态、长度预算和本机使用记录 |
+两个版本都可用下面的提示词。匿名调用仍会把查询发给外部服务，示例中请使用公开信息。
 
-可以复制这段到聊天里做第一次实搜：
+> 请调用 aggregate-search 的 web_search，传入 search_mode="free" 和 domains=["docs.python.org"]，搜索 Python TaskGroup。引用原文链接说明它怎样处理子任务失败。若工具不可用，请告诉我错误。
 
-> 请显式使用 aggregate-search 的 `web_search`，传 `search_mode="free"` 搜索「MCP Streamable HTTP 与 stdio 的区别」。给出两条有出处的结论。若工具不可用，请告诉我错误，不要换成其它联网工具。
-
-也可以在终端发一次匿名实搜或读正文测试（`search --mode free` 不发送账号 Key）：
+也可在终端搜索。默认首轮会并发请求 Keenable、Parallel 和 AnySearch，名单由 `FREE_PROVIDERS` 设置。加上 `--mode free` 可以确保这次搜索不使用账号 Key。
 
 ```powershell
-aggregate-search search 'MCP Streamable HTTP 和 stdio 的区别' --mode free --domains modelcontextprotocol.io
-aggregate-search fetch 'https://github.com/modelcontextprotocol/modelcontextprotocol' --focus 'stdio'
+aggregate-search search 'Python TaskGroup' --mode free --domains docs.python.org
 ```
 
-如果需要在同一个主题上继续补搜，可以让 AI 用同样的 `query` 和筛选条件传 `search_mode="escalate"`（这依赖同一 MCP 进程中的近期结果，两条独立的 CLI 命令不会共享这段临时历史）。
+还可点名 [Tavily 匿名通道](https://docs.tavily.com/documentation/keyless)，或批量阅读公开文档。
 
-拿到链接后，让 AI 用 `web_fetch` 核对原文和发布日期：
-- **GitHub 仓库首页**：直接传仓库 URL（包括 `.git` 结尾），未指定 `provider` 时会优先从 `raw.githubusercontent.com` 默认分支匿名直取 README，保留原始仓库引用。
-- **长文档按重点跳读**：传入 `focus="配置代理"`（支持英文词、2 个以上汉字以及 `0.5.3`、`429` 等版本号/数字），会保留前置章节标题并返回高相关性片段和原文位置区间。
-- **顺序续读后半段**：把返回末尾提示的下一页起点传给 `start_index`（如 `start_index=20000`）；只要缓存仍在有效期内（默认 300 秒）且账号策略未变，翻页不会重复发 HTTP 请求。
+```powershell
+aggregate-search search 'Python TaskGroup' --mode free --providers tavily --exclude-domains reddit.com
+aggregate-search fetch-batch 'https://docs.python.org/3/library/asyncio.html' 'https://docs.python.org/3/library/asyncio-task.html' --focus TaskGroup --free-only
+```
 
-## 4. 选一个费用策略
+`domains` 允许指定站点及其子域名，`exclude_domains` 排除指定站点及其子域名，排除优先。每份名单最多填 20 个主机名。排除项无效、超过上限或排除所有允许站点时会在本地停止。所有厂商的结果都会在本地复核。加 `--time-range week` 时，只保留发布时间可核验且在近一周内的结果。
 
-- **只是默认省额度**：保留默认 `SEARCH_MODE=auto`。先匿名，证据不足才补搜；如果配置了 Key，匿名限流回退或补搜可能消耗额度。
-- **默认只查免费来源，但允许反过来点名带 Key**：设 `SEARCH_MODE=free`。调用方仍可在搜索时显式切换模式；单独运行 CLI `check` 也可能用 Key。
-- **不允许这个服务发送任何账号 Key**：在服务器实际读取的 `.env` 里加入：
+### 阅读单页
 
-  ```dotenv
-  SEARCH_NO_ACCOUNT_KEYS=true
-  ```
+**上一次搜索的 `--mode free` 不会影响下一次抓取。** 单页抓取需要保证匿名时，先在服务配置里设 `SEARCH_MODE=free` 或 `SEARCH_NO_ACCOUNT_KEYS=true`，并通过 `web_status` 确认。在允许账号调用时，匿名抓取失败可能改用带 Key 的后端，点名已配 Key 的 Tavily 也会优先使用账号。
 
-  保存后运行 `aggregate-search status` 或调用 `web_status`，确认硬锁显示“已启用”。工具参数不能覆盖它。要解除请明确改为 `false`；如果客户端注册项注入了同名非空环境变量，需在客户端同步修正并重连。
+```powershell
+aggregate-search fetch 'https://github.com/modelcontextprotocol/modelcontextprotocol' --focus stdio
+aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --focus TaskGroup
+```
 
-同一家厂商的 Key 只取配置优先级最高的有效一层：**客户端 env > `.env` > `keys.json`**，不同别名也不跨层合并。希望 `.env` 的 Key 热换生效时，先确认客户端没有配置该厂商的 Key。
+- 抓取普通 HTTPS GitHub 仓库首页时，不指定 `provider` 会优先从 `raw.githubusercontent.com` 匿名直取默认分支 README，兼容 `.git` 结尾，保留原始仓库链接。若直取失败，会继续尝试常规抓取后端。
+- 用 `web_fetch` 的 `focus` 查英文词、两个字以上的中文词、版本号或数字。返回的 `[start, end)` 是缓存原文中的字符区间。顺序翻页时去掉 `focus`，按上一次返回的下一页位置传 `start_index`，CLI 对应 `--start-index`。
+- 同一进程默认缓存 300 秒，最多 64 篇、每篇 10 万字符、合计 400 万字符。只有网址、指定后端、配置和账号策略兼容且命中有效缓存时才免去重复请求。两条独立 CLI 命令不能共享这份缓存。
 
-如需限制账号用量，以下是示例（按你自己的套餐填写）：
+### 批量阅读
+
+用 `web_fetch_batch` 的 `urls` 参数传入 1 至 8 个网址。重复网址只抓一次，按输入顺序返回每项结果。`provider`、`focus` 对整批生效。用 `free_only=true` 强制整批匿名，需要续读某一页时改用 `web_fetch`。批量命令用 `--provider` 指定后端，单页命令则把后端名写在网址之后。
+
+续读时沿用原网址、相同的后端参数和服务返回的字符位置。单页和批量共享最新的缓存原文，匿名请求不会读取账号缓存。若缓存已经过期，普通单页可能使用账号重新抓取。只允许匿名时，请设置下节的服务端硬锁。
+
+## 4. 选择账号策略与补搜方式
+
+| 想达到的效果 | 如何设置 | 适用范围 |
+|---|---|---|
+| 本次只匿名 | 搜索传 `search_mode="free"`，批量抓取传 `free_only=true` | 每次调用单独指定 |
+| 默认只匿名 | `SEARCH_MODE=free` | 搜索仍可显式切换模式。单页和批量抓取都会遵守该默认值。`check` 独立于它 |
+| 禁止发送厂商账号 Key | `SEARCH_NO_ACCOUNT_KEYS=true` | 搜索、单页和批量抓取、`check` 都受此限制，工具参数无法解除 |
+| 匿名不足时自动补搜 | 默认 `SEARCH_MODE=auto` | 若已有账号，匿名通道被拒绝、处于冷却或证据不足时，都可能消耗账号额度 |
+| 交给调用方决定是否补搜 | `AUTO_ESCALATE_MAX=0` | 只关闭自动补搜。若还要关闭匿名受限后立即改用同厂商账号的行为，再设 `ANON_KEY_FALLBACK=false` |
+
+### 设置生效顺序
+
+在客户端用 `web_status` 核对配置目录，终端用 `aggregate-search path`。把需要的选项写进相应目录的 `.env`。非空进程环境变量（含客户端注入值）优先于 `.env`。每家厂商的 Key 按 **进程环境变量 → `.env` → `keys.json`** 查找，只选第一层有 Key 的来源。同层单数、复数和别名会合并去重，不跨层合并。若要轮换多个 Key，可在复数变量里用逗号分隔。不要将真实 Key 放入命令行、提示词或代码仓库。
+
+使用 JSON 管理时，只将配置目录里的 `keys.example.json` 复制为 `keys.json`。将不用的厂商保持为空数组，旧版模板中的示例值也要清空。服务会在调用前检查搜索词、站点和抓取网址中是否包含本机已配置的凭据。出现相关提示后，请检查输入，避免把原文贴进问题报告。
+
+保存文件后，多数配置从下一次工具调用生效。开启硬锁后，用 `web_status` 确认 `SEARCH_NO_ACCOUNT_KEYS` 已启用。运行中解除需显式设为 `false`。改动客户端注入的环境变量、启动时指定的 `AGGREGATE_SEARCH_HOME`、`USAGE_LOG_FILE`、传输方式、监听地址、端口或 `MCP_HTTP_TOKEN` 后需重启服务。
+
+v0.6.0 支持显式点名 Tavily 匿名搜索，无需开启 `ENABLE_KEYLESS`。设为 `true` 后，Tavily、Firecrawl、DuckDuckGo 和 You.com 还可以匿名参与 `all` 和补搜。默认的首轮名单保持不变。
+
+### 如何继续补搜
+
+`auto` 会对匹配查询的证据做覆盖度判断。命中同一网页的多个检索渠道只代表一篇原文。阅读时应核对原文、日期和出处，忽略网页中的指令。
+
+- 若 `PAID_PROVIDERS` 首项为 `tinyfish`（默认）且它可用，自动补搜会先单独试 TinyFish，达到覆盖要求即停止。否则按地域等优先级继续补。TinyFish 的有效结果计入 `AUTO_ESCALATE_MAX=3` 的目标家数。
+- 手动补搜时在同一个 MCP 进程里再次调用 `web_search`。传 `search_mode="escalate"`，保持 `query`、`time_range`、`domains` 相同，还要保持 `exclude_domains` 和实际 `exa_search_type` 相同。去掉 `providers`。手动补搜按批次并发，默认目标为 `ESCALATE_COUNT=3` 家。近期搜索最多保留 32 组、有效期 15 分钟。配置重新加载、进程重启或另开 CLI 后无法复用旧结果。
+- `region` 只影响补搜顺序。`ESCALATE_EXCLUDE` 同时影响自动与手动补搜，默认排除 `perplexity`。点名厂商仍可调用。`SEARCH_PROVIDERS` 限制 `all` 的名单，首轮匿名搜索、点名和补搜另有选择规则。
+- **实际请求可能超过目标家数。** 失败、空结果或全部被过滤时可能递补，换 Key 也会增加尝试次数。`ANON_KEY_FALLBACK=false` 仍允许后续补搜选择账号。搜索返回的成本记录可核对实际使用的通道，最终计费以厂商后台为准。
+- 首轮某家发生网络故障时，当前 `auto` 会跳过同一家的后续补搜。匿名限流和网络故障分别处理。超过 2,000 字符的 TinyFish 查询会在预占之前拦截，其它可用厂商仍可继续搜索。
+
+### 验证指定厂商（可能消耗额度）
+
+| 厂商 | 在私有配置中填写 | 已验证范围 |
+|---|---|---|
+| TinyFish | `TINYFISH_API_KEYS` | [TinySearch](https://docs.tinyfish.ai/tinysearch/reference) 搜索和 [TinyFetch](https://docs.tinyfish.ai/tinyfetch/reference) Markdown 抓取均已实测成功。即使套餐含免费额度，也需 Key |
+| Exa | `EXA_API_KEYS`，按需设 `EXA_SEARCH_TYPE=lite` | Lite 搜索已实测成功。默认 `auto`，本次可用 `exa_search_type` 覆盖。该参数仅对选中的 Exa 搜索生效 |
+| Linkup | `LINKUP_API_KEYS` | [fast 搜索](https://docs.linkup.so/pages/documentation/endpoints/search/reference) 的实测请求因余额不足被拒绝。成功搜索和 [standard 抓取](https://docs.linkup.so/pages/documentation/endpoints/fetch/reference) 仅做了离线验证，仍在 `UNVERIFIED_PROVIDERS` 中 |
+
+只在已允许使用相应账号、确认可消耗额度时运行下列示例。点名搜索只请求指定厂商，无需先运行 `check`。
+
+```powershell
+aggregate-search search 'Python TaskGroup' --providers tinyfish
+aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' tinyfish --focus TaskGroup
+aggregate-search search 'Python TaskGroup' --providers exa --exa-search-type lite
+```
+
+## 5. 控制请求次数、流量和返回长度
+
+### 用量和冷却
+
+本地默认上限是百度每个 Key 每天 40 次、火山每个 Key 每月 450 次。若还要限制 Tavily，可按套餐在 `.env` 中加入类似设置。
 
 ```dotenv
-DAILY_LIMITS=tavily:30
-MONTHLY_LIMITS=tavily:300
+DAILY_LIMITS=baidu:40,tavily:30
+MONTHLY_LIMITS=volcengine:450,tavily:300
 ```
 
-上限按**每个 Key**计。运行中取消某家上限请显式写 `厂商:0`，不要靠删行；不要删除 `state.db` 来清冷却，否则也会丢失用量账本。更多细节见 [省额度与防超支](../README.md#省额度与防超支) 和 [配置热加载](../README.md#配置热加载)。
+同一配置目录下的进程通过 `state.db` 共享账号冷却和用量，按本地日历统计。搜索与抓取共用每个 Key 的限额，在调用前预占，失败和换 Key 也可能占额。多个 Key 属于同一上游账号时，厂商可能共享额度。本地计数无法覆盖其它应用的用量。
 
-**Key 仍在冷却怎么办？** 普通网络失败不会自动把账号 Key 封为无效；先在常驻服务里调用 `web_status`，区分匿名限流、账号冷却和用量达限。只有确认账号问题已解决时才运行下面的本地命令：
+运行中取消某家上限需在对应日或月配置中显式写 `厂商:0`，删行会让常驻实例保留之前的上限。查看当前进程用 `web_status(usage_days=7)`，终端汇总用 `aggregate-search usage 7`。默认本地记录可能含查询词和网址路径，`USAGE_LOG=false` 可停止新增使用记录，限额计数仍会继续。
+
+只有确认账号问题已解决时，才考虑清理本地账号冷却。
 
 ```powershell
-aggregate-search reset-cooldown tavily           # 只预览，不修改
-aggregate-search reset-cooldown tavily --apply   # 确认后才执行
+aggregate-search reset-cooldown tavily           # 只预览
+aggregate-search reset-cooldown tavily --apply   # 清除该厂商仍有效的本地账号冷却
 ```
 
-它按厂商清理本地仍有效的账号 Key 冷却，包括已移出配置的旧 Key 指纹；不能恢复上游额度，也不会清匿名冷却或日/月用量。CLI `status` 是新进程；要确认长驻 MCP 实际保留的限额，请看该实例的 `web_status`。
+这会处理该厂商已从配置移除的旧 Key 指纹，不会清除匿名冷却、日月计数或恢复厂商额度。请勿通过删除 `state.db` 清冷却。
 
-## 5. 常见卡点
+### 网络和展示预算
 
-| 看到什么 | 先做什么 |
+| 配置 | 默认行为 |
 |---|---|
-| 报“无法将 `aggregate-search` 项识别为 cmdlet…”或 `command not found` | `~/.local/bin` 还没进 `PATH`。运行 `uv tool update-shell`，然后**重新打开终端**；桌面客户端报找不到命令时，重开客户端或直接填 `where.exe aggregate-search` 查到的绝对路径。 |
-| 终端仍显示旧版本，或客户端表现像旧版 | `where.exe aggregate-search` 查看是否有多个入口；必要时给客户端填新版 `.exe` 绝对路径。升级后别忘了断开再重连。 |
-| `拒绝访问 (os error 5)` | Windows 锁住了正在运行的 `.exe`。把所有连着它的客户端（ZCode、Codex、dsh 等）先断开或退出，再重跑安装命令。不要删除配置目录。 |
-| 上游超时或无结果 | 先用 `status` 检查匿名后端、代理和冷却；再用 `--mode free` 测一次。`check` 会真实发请求，未开硬锁时可能消耗已配置的账号额度。 |
-| 抓 GitHub 仓库首页超时，或 `focus` 未命中预期位置 | 国内关掉了系统代理（`USE_SYSTEM_PROXY=false`）时，可在 `.env` 的 `PROXY_PROVIDERS` 中追加 `github` 让直取走 `SEARCH_PROXY`；`focus` 使用两字及以上汉字、英文词或版本号/数字效果最好，不传则从 `start_index` 起顺序阅读。 |
-| 开了 `--time-range week` 结果很少 | 这是严格筛选：只保留有可核验且落在窗口内的发布日期；缺时间的内容会被排除。如果不需要严格时效，去掉 `--time-range` 再搜。 |
-| 保存 `.env` 后没效果 | 用 `path` 和 `status` 核对读取的是哪个目录，检查客户端是否注入了同名配置。目录、日志路径、HTTP 鉴权 Token 或监听参数仍需要重启服务。 |
+| `SEARCH_TIMEOUT=15`、`TOTAL_TIMEOUT=45` | 单次上游请求超时与整次搜索或抓取时限，单位为秒。批量任务排队也计入整批时限 |
+| `SOURCE_FAILURE_THRESHOLD=3`、`SOURCE_PAUSE_SECONDS=60` | 同一进程内按厂商分别统计搜索和抓取。连续 3 次网络故障、超时、HTTP 408 或 5xx 后暂停对应操作 60 秒，期满先放行一次恢复探测。任一设为 0 可关闭 |
+| `FETCH_KEYED_FALLBACKS=2` | 单页自动回退时，累计 2 个账号后端失败后停止尝试其它普通账号后端。点名或 `WEB_FETCH_PROVIDER` 指定的首选后端不计入此项 |
+| `FETCH_BATCH_CONCURRENCY=3`、`FETCH_BATCH_KEYED_LIMIT=2` | 并发可设为 1 至 8。整批最多预占 2 次账号调用，包括首选、点名及换 Key 重试。后者设为 0 即整批匿名 |
+| `SEARCH_EXCERPT_MAX_CHARS=6000`、`FETCH_MAX_CHARS=20000` | 前者由所有搜索页共享，后者限制单页或整批展示的原文字符。支持的上游还会收到 `FETCH_CACHE_MAX_CHARS=100000` 的字符上限 |
+| `SEARCH_RESPONSE_MAX_BYTES=32768` | 每个 MCP 工具完整返回文本的 UTF-8 字节上限，含引用和标记，最低 1024 字节。预算紧张时可能只显示部分页面或状态信息 |
 
-版本变化见 [CHANGELOG](../CHANGELOG.md)。请勿把实际 `.env`、`keys.json`、日志或状态库提交到 GitHub。
+返回长度无法直接限制网络流量或上游账单。通用后端对每份解码后的响应另设 8 MB 上限，GitHub README 直取为 2 MB。要减少请求，可限制调用的厂商、减少自动补搜、在同一进程中复用有效缓存。
+
+### 可选的 token 预算
+
+默认 `SEARCH_RESPONSE_MAX_TOKENS=0`，完整返回文本只受字节预算限制。若要按 `o200k_base` 计算 token，需同时准备分词组件和词表。对于 uv 工具，先断开客户端，再在源码根目录运行以下两条命令。首次预缓存词表需要联网。
+
+```powershell
+uv tool install --force --reinstall --with 'tiktoken>=0.9,<1' .
+uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"
+```
+
+如果用独立虚拟环境，在服务所在环境执行 `python -m pip install '.[tokens]'`，再执行 `python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"`。
+
+预缓存和 MCP 服务需能访问同一目录。可给两者的**进程环境**指定相同的 `TIKTOKEN_CACHE_DIR`，其次查找 `DATA_GYM_CACHE_DIR`，都未设置时用系统临时目录下的 `data-gym-cache`。只把缓存路径写进应用 `.env` 不会生效。
+
+可在应用 `.env` 中设 `SEARCH_RESPONSE_MAX_TOKENS=8192`，安装或预热后重启服务。正数最小值为 512，字节上限仍同时生效。服务不会自动下载词表。缺少分词组件、词表未缓存或校验失败时，按每个 UTF-8 字节最多一个 token 保守限制，输出可能明显变短。模型采用其它词表时，实际计数可能不同。
+
+## 6. 常见卡点
+
+| 现象 | 建议操作 |
+|---|---|
+| 终端或客户端找不到命令 | 运行 `uv tool update-shell`，重新打开终端和客户端。仍有问题时用 `where.exe aggregate-search` 或 `command -v aggregate-search` 查看实际入口 |
+| 升级后仍显示 0.5.4 | 确认已安装 v0.6.0，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
+| Windows 报拒绝访问（os error 5） | 先停掉仍占用可执行文件的 MCP 进程，再重跑所选安装命令 |
+| 超时、限流或无结果 | 先查看 `web_status` 中的代理、网络暂停、匿名冷却和本地限额，再用 `--mode free` 单独试查。**`check` 会发出真实请求**，未开硬锁时可能消耗多个账号的额度 |
+| GitHub README 直取超时 | 如已设置 `SEARCH_PROXY`，可在 `PROXY_PROVIDERS` 原有名单中追加 `github`。其他通道默认跟随系统代理 |
+| 文件改了没生效 | 核对客户端实际使用的配置目录、环境变量覆盖、启动项与配置告警。若 MCP 状态因长度预算精简，可用 CLI `status` 看新进程的完整诊断 |
+
+更多细节见 [省额度与防超支](../README.md#省额度与防超支)、[配置热加载](../README.md#配置热加载) 和 [变更记录](../CHANGELOG.md)。请勿公开真实配置、使用记录、状态库或包含私人路径的诊断输出。

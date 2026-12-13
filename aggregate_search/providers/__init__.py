@@ -15,14 +15,14 @@ import weakref
 import ssl
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 
 import httpx
 
-from .. import config, usage
+from .. import config, health, usage
 from ..keypool import KeyPool, _fingerprint
 from . import (
     anysearch,
@@ -34,12 +34,14 @@ from . import (
     firecrawl,
     jina,
     keenable,
+    linkup,
     ollama,
     parallel,
     perplexity,
     querit,
     searxng,
     tavily,
+    tinyfish,
     volcengine,
     youcom,
     yuanbao,
@@ -85,10 +87,12 @@ REGISTRY: dict[str, tuple] = {
     "volcengine": (volcengine.search, None),
     "searxng": (searxng.search, None),
     "duckduckgo": (duckduckgo.search, None),
+    "linkup": (linkup.search, linkup.fetch),
+    "tinyfish": (tinyfish.search, tinyfish.fetch),
 }
 
 # SEARXNG 填实例地址才启用；DuckDuckGo 等免 key 源须点名或打开 ENABLE_KEYLESS。
-KEYLESS_KNOWN = frozenset({"parallel", "anysearch", "keenable", "youcom", "duckduckgo", "firecrawl"})
+KEYLESS_KNOWN = frozenset({"parallel", "anysearch", "keenable", "youcom", "duckduckgo", "firecrawl", "tavily"})
 _DEFAULT_KEYLESS = frozenset({"parallel", "anysearch", "keenable"})
 
 
@@ -187,6 +191,28 @@ def _same_site(origin: str, target: str) -> bool:
 # 重定向和同一适配器里的后续 HTTP 请求也受硬锁约束。
 _ACCOUNT_CALL: ContextVar[bool] = ContextVar("aggregate_search_account_call", default=False)
 _DEADLINE: ContextVar[float | None] = ContextVar("aggregate_search_deadline", default=None)
+
+
+@dataclass
+class _BatchQuota:
+    limit: int
+    reserved: int = 0
+
+
+_BATCH_QUOTA: ContextVar[_BatchQuota | None] = ContextVar("aggregate_fetch_batch_quota", default=None)
+
+
+@contextmanager
+def batch_quota(limit: int, deadline: float):
+    """同一批子任务继承同一个计数器。与并发发起的其它批次、单页及搜索隔离。"""
+    quota = _BatchQuota(limit)
+    quota_token = _BATCH_QUOTA.set(quota)
+    time_token = _DEADLINE.set(deadline)
+    try:
+        yield quota
+    finally:
+        _DEADLINE.reset(time_token)
+        _BATCH_QUOTA.reset(quota_token)
 
 
 def _check_deadline() -> None:
@@ -360,6 +386,8 @@ class CallRecord:
     error: str = ""
     fallback: bool = False  # 本想匿名调用，匿名通道被限流后才改用 key
     results: list[SearchResult] = field(default_factory=list, repr=False)
+    timed_out: bool = False  # 仅在总时限到期后由 run_search 标记，区别于用户取消
+    upstream_unavailable: bool = False  # 包括单个厂商的 HTTP 408 / 5xx，不表示整个网络中断
 
     @property
     def used_key(self) -> bool:
@@ -445,9 +473,20 @@ async def _with_keys(name: str, call, record: CallRecord | None = None, *, pool:
         _check_deadline()
         current, live = config.get_settings(), config.get_live_settings()
         revoked = (() if current.revision == live.revision else set(pool.keys) - set(live.API_KEYS.get(name, ())))
+        # 同一事件循环内，从检查到预占完成没有 await；跨页并发和失败换 key 均受限。
+        quota = _BATCH_QUOTA.get()
+        if quota is not None and quota.reserved >= quota.limit:
+            if last_error is not None:
+                raise ProviderError(
+                    f"{redact(str(last_error))}；批量账号预算已用完，未换 key 重试",
+                    status=last_error.status, sent=bool(sent),
+                ) from last_error
+            raise ProviderError("批量账号预算已用完", sent=False)
         key = pool.next_key(attempted | {_fingerprint(key) for key in revoked})
         if key is None:
             break
+        if quota is not None:
+            quota.reserved += 1
         attempted.add(_fingerprint(key))
         token = _ACCOUNT_CALL.set(True)
         invoked = False
@@ -546,6 +585,7 @@ async def search_one(
     domains=(),
     as_of: datetime | None = None,
     deadline: float | None = None,
+    exclude_domains=(),
 ) -> CallRecord:
     """调用一家搜索。永不抛业务异常：成败、耗时、用没用 key 都写在返回的记录里。
 
@@ -568,12 +608,15 @@ async def search_one(
                 sent=False,
             )
         # 原生时间和站点能力分开；不支持原生站点参数的引擎用 site:。
-        filter_token = set_filters(time_range, domains, as_of)
+        filter_token = set_filters(time_range, domains, as_of, exclude_domains)
         try:
             effective_query = query if name in NATIVE_DOMAIN_PROVIDERS else query_with_sites(query)
+            if name == "tinyfish":
+                # 本地能判定的参数错误先于账号预占，避免无效查询耗尽本地日/月限额。
+                tinyfish.validate_query(effective_query)
             can_fall_back = key_fallback and has_keys(name) and not config.force_anonymous()
             pool = key_pool(name)
-            async with client_for(name) as client:
+            async with health.protect(name, "search", record), client_for(name) as client:
                 if record.auth == "anon":
                     cooling = anon_cooling(name)
                     if cooling and not (can_fall_back and pool.usable()):
@@ -605,6 +648,7 @@ async def search_one(
         finally:
             reset_filters(filter_token)
     except Exception as exc:  # CancelledError 是 BaseException，不会被这里吞掉
+        record.upstream_unavailable = health.is_network_failure(exc)
         record.error = _describe(exc)
     finally:
         _DEADLINE.reset(budget)
@@ -622,11 +666,12 @@ async def run_search(
     time_range: str = "",
     domains=None,
     as_of: datetime | None = None,
+    exclude_domains=None,
 ):
     """并发查询多家，返回 (结果, 错误, 调用记录)。
 
-    time_range / domains  可选过滤条件，透传给支持原生过滤的厂商，
-                          其余厂商在查询里拼 site: 并在汇总阶段后过滤。
+    time_range / domains / exclude_domains  透传给支持原生过滤的厂商。
+    白名单可在查询里拼 site:，所有筛选条件在本地复核。
 
     anonymous     要强制匿名调用的厂商名集合；传 True 表示全部强制匿名。
     key_fallback  其中哪些厂商在匿名通道被限流时允许改用 key。
@@ -657,6 +702,7 @@ async def run_search(
             record=record,
             time_range=time_range,
             domains=domains,
+            exclude_domains=exclude_domains,
             as_of=as_of,
             deadline=deadline,
         ))
@@ -669,8 +715,10 @@ async def run_search(
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    for task in pending:
-        task.cancel()
+    for record, task in zip(records, tasks):
+        if task in pending:
+            record.timed_out = True
+            task.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     for record, task in zip(records, tasks):

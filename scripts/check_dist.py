@@ -6,6 +6,7 @@ import configparser
 from email.parser import BytesHeaderParser
 from fnmatch import fnmatchcase
 import gzip
+import json
 from pathlib import Path
 import stat
 import tarfile
@@ -22,10 +23,10 @@ SDIST_FILES = {"README.md", "README_EN.md", "CHANGELOG.md", "docs/usage-guide.md
 COMMANDS = ("aggregate-search", "aggregate-search-mcp")
 # Match path components, not substrings: env.example and keys.example.json are templates.
 PRIVATE = (
-    ".env", ".env.*", ".env~", "keys.json", "keys.json.*", "keys.json~",
-    "*.db", "*.db-*", "*.sqlite", "*.sqlite-*", "*.sqlite3", "*.sqlite3-*",
+    ".aggregate-search", ".env*", "*.env", "keys.json*",
+    "*.db", "*.db-*", "*.db.*", "*.sqlite", "*.sqlite-*", "*.sqlite3", "*.sqlite3-*",
     "usage.jsonl*", "*.log", "*.log.*", "key-state.json*", ".key-state.json*",
-    "usage-counters.json*", "*.migrated", "*.migrated.*",
+    "usage-counters.json*", "*.migrated*",
 )
 
 
@@ -61,6 +62,14 @@ def check_contents(files, read, version, metadata, entries, required):
     missing = required.union({metadata, entries}) - files
     if missing:
         raise DistError(f"missing files: {', '.join(sorted(missing))}")
+    # A template with a legitimate filename can still contain a working credential.
+    # Never echo a rejected line or value to a developer's terminal or CI logs.
+    example = read(f"{PACKAGE}/templates/env.example").decode("utf-8-sig")
+    if any(s.strip() and not s.lstrip().startswith("#") for s in example.splitlines()):
+        raise DistError("env.example: template must contain comments only")
+    keys = json.loads(read(f"{PACKAGE}/templates/keys.example.json"))
+    if not isinstance(keys, dict) or any(v != [] for k, v in keys.items() if not k.startswith("_")):
+        raise DistError("keys.example.json: template provider lists must be empty")
     if source_version(read(INIT)) != version:
         raise DistError(f"{INIT}: version differs from checkout ({version})")
     headers = BytesHeaderParser().parsebytes(read(metadata))

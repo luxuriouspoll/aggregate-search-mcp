@@ -1,17 +1,23 @@
 # 密钥与本机状态：正式位置是 ~/.aggregate-search/，这里只是防止旧位置的文件被误提交
-.env
-keys.json
-.key-state.json
-.env.*
-key-state.json
-usage.jsonl
-usage.jsonl.1
-usage-counters.json
+.aggregate-search/
+.env*
+*.env
+keys.json*
+.key-state.json*
+key-state.json*
+usage.jsonl*
+usage-counters.json*
+*.log
+*.log.*
 # 新版把冷却状态与计数存这里（SQLite + WAL）
-state.db
-state.db-wal
-state.db-shm
-*.migrated
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.migrated*
 *.tmp
 
 # Python

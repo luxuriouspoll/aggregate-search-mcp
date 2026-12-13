@@ -38,6 +38,9 @@ SANDBOX_ENV: dict[str, str] = {
 }
 
 ANON_THREE = {"parallel", "keenable", "anysearch"}
+# 沙盒没配 TinyFish 和百度，通用补搜应跳过它们，按这两批使用账号。
+FIRST_KEYED_BATCH = ["exa", "tavily", "querit"]
+SECOND_KEYED_BATCH = ["volcengine", "firecrawl", "jina"]
 CASES: list[tuple[str, object]] = []
 # 真实的适配器函数：{厂商: (search, fetch)}。在换成假后端之前存下来，
 # 专门用来测「适配器自己的解析和报错逻辑」——假后端测的只是调度。
@@ -177,9 +180,10 @@ def _reset_store() -> None:
 
 def _reset() -> None:
     """每个用例开始前清场：假后端、搜索缓存、冷却状态、用量计数、使用记录。"""
-    from . import config, keypool, providers, server
+    from . import config, health, keypool, providers, server
 
     FAKES.reset()
+    health.reset()
     _restore_fakes()
     server._RECENT.clear()
     server._SERIAL.clear()
@@ -262,22 +266,22 @@ async def t_auto_anonymous():
     from . import providers, server
 
     text = await server.web_search("MCP 协议是什么")
-    assert {name for name, _ in FAKES.calls} == ANON_THREE, FAKES.calls
+    assert [name for name, _ in FAKES.calls] == ["keenable", "parallel", "anysearch"], FAKES.calls
     assert all(key == "" for _, key in FAKES.calls), FAKES.calls
     assert providers.has_keys("parallel"), "沙盒里应当配了 parallel 的 key"
     assert "没有发送任何账号 key" in text, text
     assert "本地门禁通过" in text, text
 
 
-@case("free 模式：显式指定配了 key 的 parallel 也能用，且不带 key")
+@case("free 模式：显式指定已配 key 的 parallel 和 tavily 均走匿名，跳过仅支持账号的 exa")
 async def t_free_explicit():
     from . import server
 
     text = await server.web_search(
-        "MCP 协议是什么", providers=["parallel", "tavily"], search_mode="free"
+        "MCP 协议是什么", providers=["parallel", "tavily", "exa"], search_mode="free"
     )
-    assert FAKES.calls == [("parallel", "")], FAKES.calls
-    assert "tavily: 未调用（只做匿名调用" in text, text
+    assert FAKES.calls == [("parallel", ""), ("tavily", "")], FAKES.calls
+    assert "exa: 未调用（只做匿名调用" in text, text
     assert "没有发送任何账号 key" in text, text
 
 
@@ -366,7 +370,7 @@ def _child_hard_no_account_keys() -> None:
         assert all(providers.has_keys(name) for name in ("parallel", "exa", "tavily"))
         for mode, selected, names in (
             ("all", None, ANON_THREE),
-            ("all", ["parallel", "tavily"], {"parallel"}),
+            ("all", ["parallel", "tavily", "exa"], {"parallel", "tavily"}),
             ("escalate", None, ANON_THREE),
         ):
             FAKES.calls.clear()
@@ -382,9 +386,9 @@ def _child_hard_no_account_keys() -> None:
         FAKES.calls.clear()
         FAKES.anon_errors["parallel"] = ProviderError("free-tier rate limit", status=429, retry_after=0)
         _, errors, records = await providers.run_search(
-            ["parallel", "tavily"], "底层搜索", 3, key_fallback=("parallel",),
+            ["parallel", "exa"], "底层搜索", 3, key_fallback=("parallel",),
         )
-        assert FAKES.calls == [("parallel", "")] and set(errors) == {"parallel", "tavily"}, FAKES.calls
+        assert FAKES.calls == [("parallel", "")] and set(errors) == {"parallel", "exa"}, FAKES.calls
         assert records[0].sent and not records[1].sent and not any(r.used_key for r in records), records
         FAKES.anon_errors.clear()
 
@@ -449,6 +453,7 @@ def t_keypool():
     assert classify(402, "") == "quota"
     assert classify(429, "rate limit exceeded") == "rate"
     assert classify(429, "monthly quota exceeded") == "quota"
+    assert classify(429, "Your organization does not have enough funds to perform this request") == "quota"
     assert classify(500, "") is None
     # 403 只有明确指向 key 时才判 invalid，否则按限流短冷却
     assert classify(403, "invalid api key") == "invalid"
@@ -521,7 +526,7 @@ async def t_auto_escalate():
 
     FAKES.empty = set(ANON_THREE)
     text = await server.web_search("MCP 协议是什么")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
     assert "动用了 **3 个厂商的账号 key**" in text, text
 
 
@@ -532,7 +537,7 @@ async def t_domestic_fills():
     assert not providers.has_keys("baidu")
     FAKES.empty = set(ANON_THREE)
     text = await server.web_search("中国最新的人工智能政策")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == ["volcengine", "exa", "tavily"], FAKES.calls
     assert "baidu" not in dict(FAKES.calls)
     assert "识别到国内实体" in text, text
 
@@ -543,10 +548,10 @@ async def t_backfill():
     from .providers.base import ProviderError
 
     FAKES.empty = set(ANON_THREE)
-    FAKES.errors["volcengine"] = ProviderError("HTTP 500: upstream boom", status=500)
+    FAKES.errors["exa"] = ProviderError("HTTP 500: upstream boom", status=500)
     text = await server.web_search("MCP 协议是什么")
-    assert _keyed() == ["volcengine", "querit", "tavily", "exa"], FAKES.calls
-    assert "volcengine（key）: 失败" in text and ">HTTP 500: upstream boom</untrusted_content>" in text, text
+    assert _keyed() == FIRST_KEYED_BATCH + ["volcengine"], FAKES.calls
+    assert "exa（key）: 失败" in text and ">HTTP 500: upstream boom</untrusted_content>" in text, text
     assert "有效返回 **3 家**" in text and "失败 **1 家**" in text, text
 
 
@@ -572,18 +577,18 @@ async def t_escalate_mode():
     query = "MCP 协议是什么"
     first = await server.web_search(query)
     assert 'search_mode="escalate"' in first, first
-    assert "预计 volcengine, querit, tavily" in first, first
+    assert "预计 exa, tavily, querit" in first, first
 
     FAKES.calls.clear()
     second = await server.web_search(query, search_mode="escalate")
     assert FAKES.calls and all(key for _, key in FAKES.calls), FAKES.calls
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
     assert "并入" in second and "parallel: 沿用此前结果" in second, second
     assert "（6 个检索渠道，1 个原始页面：" in second, second          # 匿名 3 家 + 补搜 3 家的证据合并到同一页面
 
     FAKES.calls.clear()
     await server.web_search(query, search_mode="escalate")
-    assert _keyed() == ["exa", "firecrawl", "jina"], FAKES.calls   # 再补就换下一批
+    assert _keyed() == SECOND_KEYED_BATCH, FAKES.calls   # 再补就换下一批
 
     FAKES.calls.clear()
     fourth = await server.web_search(query, search_mode="escalate")
@@ -591,12 +596,25 @@ async def t_escalate_mode():
     assert "已没有尚未查询且可用的厂商" in fourth, fourth
 
 
+@case("补搜提示计入匿名限流回退和后续递补可能消耗的账号额度")
+async def t_escalate_cost_hint():
+    from . import config, server
+
+    for first in ("parallel", "anysearch"):
+        with config.use_settings(GLOBAL_PROVIDERS=(first, "exa"), ADAPTIVE_ROUTING=False,
+                                 ESCALATE_COUNT=1, ANON_KEY_FALLBACK=True):
+            text = await server.web_search(f"check {first}", region="global", providers=["keenable"])
+        assert f"预计 {first}" in text and "都是匿名调用" not in text
+        assert "可能消耗账号额度" in text
+    assert not _keyed()
+
+
 @case("escalate：没有此前结果时直接补 3 家，不跑匿名阶段")
 async def t_escalate_fresh():
     from . import server
 
     text = await server.web_search("Kubernetes 滚动升级怎么回滚", search_mode="escalate")
-    assert _keyed() == ["tavily", "exa", "firecrawl"], FAKES.calls   # 识别到国际实体
+    assert _keyed() == ["exa", "tavily", "querit"], FAKES.calls   # 识别到国际实体
     assert len(FAKES.calls) == 3
     assert "没有找到同一问题的近期结果" in text, text
 
@@ -607,12 +625,12 @@ async def t_region_param():
 
     FAKES.empty = set(ANON_THREE)
     await server.web_search("中国最新的人工智能政策", region="global")
-    assert _keyed() == ["tavily", "exa", "firecrawl"], FAKES.calls
+    assert _keyed() == ["exa", "tavily", "querit"], FAKES.calls
 
     _reset()
     FAKES.empty = set(ANON_THREE)
     text = await server.web_search("OpenAI 最新 API 价格", region="国内")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == ["volcengine", "exa", "tavily"], FAKES.calls
     assert "调用方指定 region=domestic" in text, text
 
     assert "region 仅支持" in await server.web_search("随便问问", region="mars")
@@ -631,7 +649,7 @@ def t_region_detect():
     assert routing.normalize_region("") == "auto"
     assert routing.normalize_region("mars") is None
     ordered, _ = routing.order_escalation("中美云计算政策对比")
-    assert ordered[:4] == ["baidu", "tavily", "volcengine", "exa"], ordered
+    assert ordered[:4] == ["baidu", "exa", "volcengine", "tavily"], ordered
     assert len(ordered) == len(set(ordered)), ordered
 
 
@@ -642,7 +660,8 @@ async def t_limits():
     from . import config, providers, server
 
     assert config.get_settings().DAILY_LIMITS.get("jina") == 2
-    assert config.get_settings().DAILY_LIMITS.get("baidu") == 90      # 内置默认：防止百度超出免费额度后计费
+    assert config.get_settings().DAILY_LIMITS.get("baidu") == 40
+    assert config.get_settings().MONTHLY_LIMITS.get("volcengine") == 450
     for _ in range(2):
         _, _, records = await providers.run_search(["jina"], "问题", 3)
         assert records[0].ok, records[0]
@@ -652,6 +671,28 @@ async def t_limits():
     assert not server._escalation_ready("jina", {}, {})
     line = providers.key_pool("jina").status_line()
     assert "已到本地用量上限" in line and "今日已用 2/2" in line, line
+
+
+@case("百度每日 40、火山每月 450 的末次预占与超限拦截")
+async def t_baidu_volcengine_limits():
+    from . import config, providers, server, store, usage
+    from .keypool import _fingerprint
+
+    day, month = store.periods()
+    for name, scope, period, cap in (("baidu", "day", day, 40), ("volcengine", "month", month, 450)):
+        key = _fake_key(name)
+        fp = _fingerprint(key)
+        with config.use_settings(API_KEYS={name: (key,)}):
+            store.increment_counters([(scope, period, name, fp, cap - 1)])
+            before = len(FAKES.calls)
+            ended = await asyncio.gather(*(
+                server.web_search("配额边界", providers=[name]) for _ in range(2)
+            ))
+            assert len(FAKES.calls) == before + 1, (name, len(FAKES.calls) - before)
+            assert sum("本地用量上限" in answer and "没有发出请求" in answer for answer in ended) == 1
+            assert usage.used(name, fp)[0 if scope == "day" else 1] == cap
+            assert providers.key_pool(name).usable() == 0
+            assert not server._escalation_ready(name, {}, {})
 
 
 @case("使用记录：只写在配置目录，且不含任何 key")
@@ -687,7 +728,7 @@ async def t_fetch_free_first():
 
     chain = server.fetch_chain()
     assert chain[:2] == [("parallel", True), ("keenable", True)], chain
-    assert [name for name, _ in chain[2:]] == ["tavily", "jina", "firecrawl", "exa", "parallel"], chain
+    assert [name for name, _ in chain[2:]] == ["firecrawl", "tavily", "jina", "exa", "parallel"], chain
     text = await server.web_fetch("https://example.com/a")
     assert FAKES.fetch_calls == [("parallel", "")], FAKES.fetch_calls
     assert text.startswith("抓取后端: parallel（匿名）"), text[:80]
@@ -701,9 +742,9 @@ async def t_fetch_fallback():
     FAKES.fetch_errors["parallel"] = ProviderError("HTTP 429: too many requests", status=429)
     FAKES.fetch_text["keenable"] = "太短"
     text = await server.web_fetch("https://example.com/a")
-    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "tavily"], FAKES.fetch_calls
-    assert FAKES.fetch_calls[2][1] != "", "轮到 tavily 时应带 key"
-    assert text.startswith("抓取后端: tavily（账号 key）"), text[:80]
+    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "firecrawl"], FAKES.fetch_calls
+    assert FAKES.fetch_calls[2][1] != "", "轮到 firecrawl 时应带 key"
+    assert text.startswith("抓取后端: firecrawl（账号 key）"), text[:80]
     assert "已跳过失败后端: parallel（匿名）" in text and "正文过短" in text, text[:300]
 
     # 地址本身打不开：免费后端 + 2 个带 key 的都失败后就停，不把每家的额度都试一遍
@@ -711,9 +752,9 @@ async def t_fetch_fallback():
     for name in ("parallel", "keenable", "tavily", "jina", "firecrawl", "exa"):
         FAKES.fetch_errors[name] = ProviderError("HTTP 422: could not be resolved", status=422)
     text = await server.web_fetch("https://example.invalid/a")
-    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "tavily", "jina"], FAKES.fetch_calls
+    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "firecrawl", "tavily"], FAKES.fetch_calls
     assert "抓取失败" in text, text
-    assert "为节省额度，没有继续尝试 firecrawl（key）, exa（key）" in text, text
+    assert "为节省额度，没有继续尝试 jina（key）, exa（key）" in text, text
 
     # 抓到的是空正文：算失败，换下一个后端
     _reset()
@@ -732,12 +773,204 @@ async def t_fetch_fallback():
 
 # ---------------- 工具说明与状态 ----------------
 
+@case("批量抓取并发有界、原顺序返回，重复项共享正文，失败与缓存逐页处理")
+async def t_batch_fetch():
+    from . import config, providers, server
+    from .providers.base import FetchResult, ProviderError
+
+    active = peak = 0
+    calls = []
+    async def fetch(client, key, url):
+        nonlocal active, peak
+        calls.append(url)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(.02 if url.endswith("/a") else 0)
+        active -= 1
+        if url.endswith("/b"):
+            raise ProviderError("upstream failed")
+        return FetchResult("keenable", url, content="Article " + url[-1])
+
+    a, b, c = [f"https://example.org/{name}" for name in "abc"]
+    with config.use_settings(FETCH_BATCH_CONCURRENCY=2), patch.dict(
+        providers.REGISTRY, {"keenable": (None, fetch)}
+    ):
+        text = await server.web_fetch_batch([a, b, a, c, "ftp://bad"], provider="keenable")
+        assert peak == 2 and sorted(calls) == [a, b, c], (peak, calls)
+        assert text.index("Article a") < text.index("upstream failed") < text.index("Article c"), text
+        assert text.count("Article a") == 1 and "同第 1 项" in text and "合法" in text
+        assert "缓存命中" in await server.web_fetch(a, provider="keenable")
+        assert "1 至 8" in await server.web_fetch_batch([])
+        assert "1 至 8" in await server.web_fetch_batch([a] * 9)
+        assert len(calls) == 3
+
+
+@case("批量抓取共用账号预算，轮换重试也占用，零限额或 free_only 强制匿名")
+async def t_batch_key_budget():
+    from . import config, server
+    from .providers.base import ProviderError
+
+    urls = [f"https://example.org/{i}" for i in range(5)]
+    FAKES.fetch_errors["tavily"] = ProviderError("limit", status=429)
+    with config.use_settings(FETCH_BATCH_KEYED_LIMIT=1):
+        text = await server.web_fetch_batch(urls, provider="tavily")
+        assert len(FAKES.fetch_calls) == 1, len(FAKES.fetch_calls)
+        assert "账号预占 1/1" in text and "批量账号预算已用完" in text and "limit" in text
+        FAKES.fetch_errors.clear()
+        FAKES.fetch_calls.clear()
+        await server.web_fetch_batch(urls[:1], provider="tavily", free_only=True)
+        assert FAKES.fetch_calls == [("tavily", "")]
+    with config.use_settings(FETCH_BATCH_KEYED_LIMIT=0):
+        await server.web_fetch_batch(urls, provider="exa")
+        assert FAKES.fetch_calls == [("tavily", "")]
+    await server.web_fetch(urls[1], provider="exa")
+    assert FAKES.fetch_calls[-1][1], "批量预算不能影响后续单页请求"
+
+
+@case("匿名批次的续读复用原文，账号缓存不能反向提供给匿名批次")
+async def t_batch_free_continuation():
+    from . import server
+
+    url = "https://example.org/public"
+    await server.web_fetch_batch([url], provider="tavily", free_only=True)
+    continued = await server.web_fetch(url, provider="tavily", start_index=10)
+    assert "缓存命中" in continued and FAKES.fetch_calls == [("tavily", "")]
+    other = "https://example.org/other"
+    FAKES.fetch_text["tavily"] = "prefix---previous"
+    await server.web_fetch(other, provider="tavily")
+    FAKES.fetch_text["tavily"] = "prefix---latest"
+    batch = await server.web_fetch_batch([other], provider="tavily", free_only=True)
+    assert "latest" in batch and "previous" not in batch
+    continued = await server.web_fetch(other, provider="tavily", start_index=9)
+    assert "缓存命中" in continued and "latest" in continued and "previous" not in continued
+    assert len(FAKES.fetch_calls) == 3 and FAKES.fetch_calls[-1] == ("tavily", "")
+
+
+@case("批量共享完整响应预算，缩减时保留页码、额度与外部文本边界")
+async def t_batch_format_budget():
+    from . import config, server
+
+    urls = [f"https://example.org/{i}" for i in range(3)]
+    FAKES.fetch_text["keenable"] = "文档编号 ✨\n" * 4000
+    with config.use_settings(SEARCH_RESPONSE_MAX_BYTES=3400):
+        text = await server.web_fetch_batch(urls, provider="keenable")
+        assert len(text.encode()) <= 3400, len(text.encode())
+        assert text.count("### 第") == 3 and "账号预占 0/" in text
+        assert text.count('<untrusted_content source=') == text.count('</untrusted_content>') == 3
+        assert all(url in text for url in urls) and "文档编号" in text
+    with config.use_settings(SEARCH_RESPONSE_MAX_BYTES=1024, SEARCH_RESPONSE_MAX_TOKENS=512):
+        text = await server.web_fetch_batch([urls[0] + "z" * 4000], provider="keenable")
+        assert len(text.encode()) <= 512 and "账号预占" in text and "web_fetch" in text
+
+
+@case("批量共用一个总时限，排队用完时限不再请求，取消后不留下后台任务")
+async def t_batch_deadline_cancel():
+    from types import SimpleNamespace
+    from . import config, providers, server
+    from .providers.base import FetchResult
+
+    now = 0.0
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    calls = []
+    async def fetch(client, key, url):
+        nonlocal now
+        calls.append(url)
+        if url.endswith("/wait"):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        now += 5.5
+        return FetchResult("keenable", url, content="done")
+
+    urls = ["https://example.org/one", "https://example.org/two"]
+    with (config.use_settings(FETCH_BATCH_CONCURRENCY=1, TOTAL_TIMEOUT=5),
+          patch.dict(providers.REGISTRY, {"keenable": (None, fetch)})):
+        with patch.object(server, "time", SimpleNamespace(monotonic=lambda: now)):
+            text = await server.web_fetch_batch(urls, provider="keenable")
+        assert calls == urls[:1] and "已到总时限" in text and "done" in text
+        job = asyncio.create_task(server.web_fetch_batch(["https://example.org/wait", urls[1]], provider="keenable"))
+        await asyncio.wait_for(started.wait(), 1)
+        job.cancel()
+        try:
+            await job
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("批量取消被吞掉")
+        assert stopped.is_set() and len(calls) == 2
+
+
+@case("CLI 批量抓取支持匿名模式并按页聚焦")
+def t_batch_cli():
+    import io
+    from contextlib import redirect_stdout
+    from . import cli
+
+    FAKES.fetch_text["parallel"] = "前言\n\nTaskGroup 详解"
+    output = io.StringIO()
+    with redirect_stdout(output):
+        try:
+            cli.main(["fetch-batch", "https://example.org/one", "https://example.org/two",
+                      "--provider", "parallel", "--free-only", "--focus", "TaskGroup"])
+        except SystemExit as exc:
+            assert exc.code == 0
+    assert FAKES.fetch_calls == [("parallel", "")] * 2
+    assert output.getvalue().count("聚焦摘录") == 2
+
+
+@case("单页和状态遵循完整文本预算，缩短后的 start_index 仍准确")
+async def t_whole_response_limits():
+    import re
+    from . import config, server
+
+    url = "https://example.org/utf8"
+    FAKES.fetch_text["parallel"] = "中文正文内容✨" * 2000
+    with config.use_settings(SEARCH_RESPONSE_MAX_BYTES=2100):
+        first = await server.web_fetch(url, provider="parallel")
+        assert len(first.encode()) <= 2100 and first.count("</untrusted_content>") == 1
+        end = int(re.search(r"start_index=(\d+)", first)[1])
+        assert 0 < end < 14000 and FAKES.fetch_text["parallel"][:end] in first
+        second = await server.web_fetch(url, provider="parallel", start_index=end)
+        assert f"原文区间 [{end}," in second and "缓存命中" in second
+        assert len(second.encode()) <= 2100
+        status = await server.web_status(usage_days=7)
+        assert len(status.encode()) <= 2100 and "SEARCH_NO_ACCOUNT_KEYS" in status
+
+
+@case("批量超长链接与异常字符不得遮蔽其它页面，含口令地址本地拒绝")
+async def t_batch_bad_page():
+    from . import config, server
+    FAKES.fetch_text["parallel"] = "document\ud800 text"
+    urls = ["https://example.org/a", "https://example.org/" + "z" * 2000,
+            "https://account:password@example.org/path"]
+    with config.use_settings(SEARCH_RESPONSE_MAX_BYTES=4096):
+        text = await server.web_fetch_batch(urls, provider="parallel", free_only=True)
+    assert len(FAKES.fetch_calls) == 2 and "password" not in text
+    assert "document" in text and urls[0] in text and len(text.encode()) <= 4096
+
+
+@case("批量小预算仍尽量展示排在前面的可引用段落")
+async def t_batch_tight_budget():
+    from . import config, server
+    FAKES.fetch_text["keenable"] = "核心段落" * 200
+    urls = [f"https://example.org/{n}" for n in range(8)]
+    with config.use_settings(SEARCH_RESPONSE_MAX_BYTES=2048):
+        text = await server.web_fetch_batch(urls, provider="keenable", free_only=True)
+    assert len(text.encode()) <= 2048 and "账号预占 0/0" in text
+    assert "核心段落" in text and urls[0] in text and "按输入顺序" in text
+    assert text.count("<untrusted_content ") == text.count("</untrusted_content>")
+
+
 @case("工具说明公开稳定参数，动态配置以 web_status 为准")
 async def t_descriptions():
     from . import config, server
 
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    assert set(tools) == {"web_search", "web_fetch", "web_status"}, set(tools)
+    assert set(tools) == {"web_search", "web_fetch", "web_fetch_batch", "web_status"}, set(tools)
+    assert {"urls", "free_only", "focus", "provider"} <= tools["web_fetch_batch"].inputSchema["properties"].keys()
     search = tools["web_search"].description
     for mode in config.SEARCH_MODES:
         assert mode in search, mode
@@ -755,12 +988,49 @@ async def t_status():
     assert str(config.CONFIG_DIR) in text, text
     assert "parallel（匿名） → keenable（匿名）" in text, text
     assert "第一阶段匿名调用，匿名被限流、补搜或点名指定时才用 key" in text, text
-    assert "baidu 每日 90 次/key" in text, text
+    assert "baidu 每日 40 次/key" in text and "volcengine 每月 450 次/key" in text, text
+    assert "连续 3 次" in text and "暂停 60 秒" in text
+    assert "批量抓取" in text and "32768 字节" in text
     assert "本进程生效" in text and "CLI status" in text and "web_status" in text, text
     assert "近 7 天使用记录" in await server.web_status(usage_days=7)
 
 
 # ---------------- 其它回归 ----------------
+
+@case("已配置凭据误入搜索词、站点、诊断或抓取网址时不会外发或写入日志")
+async def t_prevent_credential_forwarding():
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from . import cli, config, server
+
+    secret = config.get_settings().API_KEYS["tavily"][0]
+    encoded = secret.replace("-", "%2D")
+    bad_url = "https://example.org/page?q=" + encoded
+    with redirect_stdout(io.StringIO()) as output, redirect_stderr(output):
+        code = await cli._check("check " + secret)
+    assert code != 0 and secret not in output.getvalue()
+    for reply in (
+        await server.web_search("find " + secret, search_mode="free"),
+        await server.web_search("test", domains=[secret + ".example.org"]),
+        await server.web_fetch(bad_url),
+        await server.web_fetch_batch([bad_url], free_only=True),
+    ):
+        assert "凭据" in reply and secret not in reply and encoded not in reply
+    assert not FAKES.calls and not FAKES.fetch_calls
+    assert not config.USAGE_LOG_FILE.exists() or secret not in config_log_text()
+
+
+@case("使用记录回顾会在截断前遮盖新配置的凭据，超长日期范围也能返回状态")
+async def t_status_safe_history():
+    from . import config, server, usage
+
+    key = _fake_key("recent")
+    usage.log_event({"tool": "web_search", "query": "x" * 50 + key, "calls": []})
+    with config.use_settings(API_KEYS={"exa": (key,)}):
+        summary = await server.web_status(usage_days=7)
+        assert key[:10] not in summary and "x" * 50 + "***" in summary
+        assert "聚合搜索状态" in await server.web_status(usage_days=10**12)
+
 
 @case("错误信息里的 key 会被抹掉")
 async def t_redact():
@@ -958,9 +1228,9 @@ async def t_escalate_with_providers():
 async def t_backfill_on_empty():
     from . import server
 
-    FAKES.empty = set(ANON_THREE) | {"volcengine"}
+    FAKES.empty = set(ANON_THREE) | {"exa"}
     text = await server.web_search("MCP 协议是什么")
-    assert _keyed() == ["volcengine", "querit", "tavily", "exa"], FAKES.calls
+    assert _keyed() == FIRST_KEYED_BATCH + ["volcengine"], FAKES.calls
     assert "空结果 **4 家**" in text and "补搜数量" not in text, text
 
 
@@ -970,10 +1240,10 @@ async def t_no_backfill_when_offline():
     from .providers.base import NETWORK_ERROR, ProviderError
 
     FAKES.empty = set(ANON_THREE)
-    for name in ("volcengine", "querit", "tavily"):
+    for name in FIRST_KEYED_BATCH:
         FAKES.errors[name] = ProviderError(f"{NETWORK_ERROR}: ConnectTimeout: ")
     text = await server.web_search("MCP 协议是什么")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
     assert "全部是网络错误，没有继续递补" in text, text
 
 
@@ -1000,12 +1270,12 @@ async def t_cache_merges():
     query = "MCP 协议是什么"
     await server.web_search(query)
     await server.web_search(query, search_mode="escalate")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
     again = await server.web_search(query)                       # 以前这一步会把缓存整个覆盖掉
-    assert "预计 exa, firecrawl, jina" in again, again
+    assert "预计 volcengine, firecrawl, jina" in again, again
     FAKES.calls.clear()
     await server.web_search(query, search_mode="escalate")
-    assert _keyed() == ["exa", "firecrawl", "jina"], FAKES.calls
+    assert _keyed() == SECOND_KEYED_BATCH, FAKES.calls
 
 
 @case("同一问题的两个并发 escalate 不会补同一批厂商")
@@ -1019,9 +1289,7 @@ async def t_concurrent_escalate():
         server.web_search(query, search_mode="escalate"),
     )
     keyed = _keyed()
-    assert sorted(keyed) == sorted(
-        ["volcengine", "querit", "tavily", "exa", "firecrawl", "jina"]
-    ), FAKES.calls
+    assert sorted(keyed) == sorted(FIRST_KEYED_BATCH + SECOND_KEYED_BATCH), FAKES.calls
     assert len(keyed) == len(set(keyed)), keyed
     assert not server._SERIAL, server._SERIAL
 
@@ -1108,10 +1376,10 @@ async def t_fetch_recheck_once():
 
     FAKES.fetch_text["parallel"] = "太短"
     FAKES.fetch_errors["keenable"] = ProviderError("upstream error")
-    FAKES.fetch_errors["tavily"] = ProviderError("HTTP 500: boom", status=500)
+    FAKES.fetch_errors["firecrawl"] = ProviderError("HTTP 500: boom", status=500)
     text = await server.web_fetch("https://example.com/a")
     # 以前：parallel 过短 → 之后每个带 key 的后端都会被真实调用一遍
-    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "tavily"], FAKES.fetch_calls
+    assert [name for name, _ in FAKES.fetch_calls] == ["parallel", "keenable", "firecrawl"], FAKES.fetch_calls
     assert text.startswith("抓取后端: parallel（匿名）"), text[:80]
     assert "没能用别的后端复核成功" in text, text[:400]
 
@@ -1126,7 +1394,7 @@ async def t_fetch_preferred_exempt():
     with config.use_settings(FETCH_PREFERRED=("exa",), FETCH_KEYED_FALLBACKS=0):
         text = await server.web_fetch("https://example.invalid/a")
     assert [name for name, _ in FAKES.fetch_calls] == ["exa", "parallel", "keenable"], FAKES.fetch_calls
-    assert "为节省额度，没有继续尝试 tavily（key）" in text, text
+    assert "为节省额度，没有继续尝试 firecrawl（key）" in text, text
 
 
 @case("使用记录里的网址不带账号口令和 ? 后面的参数")
@@ -1149,7 +1417,7 @@ async def t_fetch_url_logged_safely():
 
     _reset()
     target = f"https://example.com/private?{params}"
-    for name in ("parallel", "keenable", "tavily", "jina"):
+    for name in ("parallel", "keenable", "firecrawl", "tavily"):
         FAKES.fetch_errors[name] = ProviderError(f"Error fetching {target}: upstream failed")
     reply = await server.web_fetch(target)
     assert target in reply, reply                       # 返回给调用方的内容不受影响
@@ -1244,6 +1512,33 @@ def t_escalation_covers_all_keyed():
     assert server._escalation_plan("keenable", {}, {}) == "anon"
     assert server._escalation_plan("tavily", {}, {}) == "key"
     assert server._escalation_plan("perplexity", {}, {}) == "key"   # 能调，只是不在自动补搜的名单里
+
+
+@case("SOCKS 代理可初始化搜索和抓取客户端，不需要发出真实请求")
+async def t_socks_client():
+    from . import config, providers
+
+    with config.use_settings(SEARCH_PROXY="socks5h://127.0.0.1:1080", SEARCH_PROXY_ALL=True):
+        async with providers.client_for("parallel") as client:
+            assert not client.is_closed
+
+
+@case("CLI 与 MCP 兼容 NO_PROXY 中的单地址 IPv6 /128，保留其它规则")
+def t_no_proxy_ipv6():
+    import io
+    from contextlib import redirect_stdout
+    from . import cli, config
+
+    output = io.StringIO()
+    env = {"NO_PROXY": "localhost,::1/128,example.com,127.0.0.0/8",
+           "ALL_PROXY": "socks5h://127.0.0.1:1080"}
+    with patch.dict(os.environ, env), config.use_settings(USE_SYSTEM_PROXY=True), redirect_stdout(output):
+        try:
+            cli.main(["search", "MCP", "--mode", "free", "--providers", "parallel"])
+        except SystemExit as exc:
+            assert exc.code == 0
+        assert FAKES.calls == [("parallel", "")], output.getvalue()[-300:]
+        assert os.environ["NO_PROXY"] == "localhost,::1,example.com,127.0.0.0/8"
 
 
 @case("带 key 的请求不会跟着跳转到别的主机")
@@ -1407,13 +1702,32 @@ def t_corrupt_state_files():
     assert "共 1 次" in usage.summarize(1)
 
 
+@case("GitHub 直取耗尽抓取总时限后，停止尝试后续后端")
+async def t_github_fetch_deadline():
+    from types import SimpleNamespace
+    from . import config, server
+
+    now = 0.0
+    async def timeout(url):
+        nonlocal now
+        now = 5.1
+        raise asyncio.TimeoutError
+
+    with (config.use_settings(TOTAL_TIMEOUT=5, SEARCH_TIMEOUT=10, FETCH_PREFERRED=("exa",)),
+          patch.object(server, "time", SimpleNamespace(monotonic=lambda: now)),
+          patch.object(server, "github_readme", timeout)):
+        text = await server.web_fetch("https://github.com/example/timeout")
+    assert "已到总时限" in text and not FAKES.fetch_calls, FAKES.fetch_calls
+
+
 @case("默认模式设成 free 时，抓取也不发送账号 key")
 async def t_fetch_respects_free():
     from . import config, providers, server
 
-    with config.use_settings(SEARCH_MODE="free", FETCH_PREFERRED=("tavily", "parallel")):
+    with config.use_settings(SEARCH_MODE="free", FETCH_PREFERRED=("exa", "parallel")):
         chain = server.fetch_chain()
-        refused = await server.web_fetch("https://example.com/a", "tavily")
+        refused = await server.web_fetch("https://example.com/a", "exa")
+        await server.web_fetch("https://example.com/a", "tavily")
         await server.web_fetch("https://example.com/a", "parallel")
         await server.web_search("本机默认搜索模式")
         assert FAKES.calls and not _keyed(), FAKES.calls
@@ -1423,7 +1737,7 @@ async def t_fetch_respects_free():
         assert "tavily" in _keyed(), FAKES.calls
     assert chain == [("parallel", True), ("keenable", True)], chain
     assert "必须带 key 才能抓取" in refused, refused
-    assert providers.has_keys("parallel") and FAKES.fetch_calls == [("parallel", "")], FAKES.fetch_calls
+    assert providers.has_keys("parallel") and FAKES.fetch_calls == [("tavily", ""), ("parallel", "")], FAKES.fetch_calls
 
 
 @case("配置文件是 UTF-16 或 GBK 编码时也能读出来，读不了会明确告警")
@@ -1511,8 +1825,8 @@ async def t_auto_empty_first_stage():
 
     with config.use_settings(FREE_PROVIDERS=()):
         text = await server.web_search("MCP 协议是什么")
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
-    assert "阶段: 补搜(volcengine, querit, tavily)" in text, text
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
+    assert "阶段: 补搜(exa, tavily, querit)" in text, text
 
 
 @case("缓存里的「试过」只记实际发出的请求，没发出去的通道过一会儿还能再试")
@@ -1544,8 +1858,8 @@ async def t_queue_time_counts():
             server.web_search(query, search_mode="escalate"),
         )
     # 第二个排队等了 0.3 秒，剩下的时间不够再开一轮：带着第一个的结果返回，不再花额度
-    assert _keyed() == ["volcengine", "querit", "tavily"], FAKES.calls
-    assert "阶段: 补搜(volcengine, querit, tavily)" in first, first
+    assert _keyed() == FIRST_KEYED_BATCH, FAKES.calls
+    assert "阶段: 补搜(exa, tavily, querit)" in first, first
     assert "沿用此前结果" in second and "没有继续递补" in second, second
 
 
@@ -1813,11 +2127,11 @@ def _wrong_typed_responses() -> list[tuple[int, object]]:
     return responses
 
 
-@case("真实适配器：19 家遇到各种异常响应，都只会正常返回或报「调用失败」，不会冒出程序错误")
+@case("真实适配器：21 家遇到各种异常响应，都只会正常返回或报「调用失败」，不会冒出程序错误")
 async def t_adapters_survive_odd_responses():
     from .providers.base import FetchResult, ProviderError, SearchResult
 
-    assert len(REAL) == 19, len(REAL)
+    assert len(REAL) == 21, len(REAL)
     problems: list[str] = []
     calls = 0
     for index, (status, body) in enumerate(_ODD_RESPONSES + _wrong_typed_responses()):
@@ -1991,7 +2305,7 @@ async def t_perplexity_scope():
     assert short["search_recency_filter"] == long["search_recency_filter"] == "week"
 
 
-@case("真实适配器：19 家正常响应都能解析出结果")
+@case("真实适配器：21 家正常响应都能解析出结果")
 async def t_adapters_parse_normal():
     import json as _json
 
@@ -2000,6 +2314,8 @@ async def t_adapters_parse_normal():
     samples = {
         # ---- 国际 / 匿名 ----
         "tavily": {"results": [page]},
+        "tinyfish": {"results": [{"title": title, "url": url, "snippet": snippet, "date": "2026-11-19"}]},
+        "linkup": {"results": [dict(page, name=title, type="text")]},
         "exa": {"results": [dict(page, text=snippet)]},
         "querit": {"error_code": 200, "results": {"result": [page]}},
         "firecrawl": {"success": True, "data": {"web": [page]}},
@@ -2253,10 +2569,10 @@ def t_unverified_ordering():
     assert verified_paid and unverified, paid
     assert max(paid.index(n) for n in verified_paid) < min(paid.index(n) for n in unverified), paid
 
-    # 国内问题里，baidu/volcengine/querit 仍在 yuanbao/zhipu/bocha 之前
+    # 国内问题优先实测过的百度与火山，未实测的国内渠道仍排在国际渠道之前。
     selected, _ = routing.order_escalation("中国最新的人工智能政策")
-    assert selected[:3] == ["baidu", "volcengine", "querit"], selected
-    assert selected.index("yuanbao") > selected.index("querit"), selected
+    assert selected[:5] == ["baidu", "volcengine", "yuanbao", "zhipu", "bocha"], selected
+    assert selected[5:8] == ["exa", "tavily", "querit"], selected
 
     # 状态页要标出来，但不能说成禁用
     report = server.status_text()
@@ -2299,7 +2615,9 @@ def t_domains_normalize():
 async def t_native_filters():
     from .providers.base import NATIVE_DOMAIN_PROVIDERS, current_filters, set_filters, reset_filters
 
-    assert set(NATIVE_DOMAIN_PROVIDERS) == {"tavily", "exa", "perplexity"}, NATIVE_DOMAIN_PROVIDERS
+    assert set(NATIVE_DOMAIN_PROVIDERS) == {
+        "tavily", "exa", "perplexity", "linkup", "tinyfish"
+    }, NATIVE_DOMAIN_PROVIDERS
     token = set_filters("week", ["example.com", "docs.python.org"])
     try:
         window, domains = current_filters()
@@ -2428,6 +2746,101 @@ async def t_domain_post_filter():
     assert "筛选条件: 站点=example.com" in text, text
 
 
+@case("排除站点在门禁前对所有厂商生效，子域名排除、相似名称保留")
+async def t_exclude_domains():
+    from . import providers, server
+    from .providers.base import SearchResult
+
+    async def mixed(client, key, query, maximum):
+        return [SearchResult("keenable", f"https://{host}/article", "MCP", rank=i)
+                for i, host in enumerate(("ads.example.com", "m.ads.example.com", "noads.example.com",
+                                          "example.com", "external.org"))]
+
+    with patch.dict(providers.REGISTRY, {"keenable": (mixed, None)}):
+        text = await server.web_search("MCP", providers=["keenable"], domains=["example.com"],
+                                       exclude_domains=["*.ADS.example.com"])
+    assert "https://ads.example.com/" not in text and "m.ads.example.com/" not in text
+    assert "external.org/" not in text and "noads.example.com/article" in text
+    assert "有效证据=2" in text and "建议补充搜索" in text
+    assert "排除站点=ads.example.com" in text and "筛后 2 条" in text
+
+
+@case("排除站点无效、数量超限或覆盖全部允许站点时，不发请求")
+async def t_exclude_invalid():
+    from . import server
+
+    for excluded in (["example.com", "not a domain"], ["example.com"],
+                     [f"news{i}.org" for i in range(21)]):
+        text = await server.web_search("MCP", domains=["docs.example.com"], exclude_domains=excluded)
+        assert "exclude_domains" in text and not FAKES.calls
+
+
+@case("补搜仅复用排除列表相同的记录，被排除的站点不占有效补搜名额")
+async def t_exclude_escalation():
+    from . import config, providers, server
+    from .providers.base import SearchResult
+
+    query = "MCP documents"
+    await server.web_search(query, providers=["parallel"], search_mode="free",
+                            exclude_domains=["spam.org"])
+    async def spam(client, key, query, maximum):
+        FAKES.calls.append(("tavily", key))
+        return [SearchResult("tavily", "https://news.spam.org/page", "MCP")]
+
+    with (
+        config.use_settings(ESCALATE_COUNT=1, ADAPTIVE_ROUTING=False, GLOBAL_PROVIDERS=("tavily", "exa")),
+        patch.dict(providers.REGISTRY, {"tavily": (spam, None)}),
+    ):
+        reply = await server.web_search(query, search_mode="escalate", region="global",
+                                        exclude_domains=["SPAM.org"])
+        assert "parallel: 沿用此前结果" in reply
+        assert "news.spam.org/page" not in reply and _keyed() == ["tavily", "exa"], _keyed()
+        other = await server.web_search(query, search_mode="escalate", region="global")
+        assert "没有找到同一问题的近期结果" in other and "news.spam.org/page" in other
+
+
+@case("Tavily 和 Exa 原生排除域名，未指定时不更改请求")
+async def t_exclude_native():
+    import json
+    from contextlib import asynccontextmanager
+    import httpx
+    from . import providers, server
+
+    seen = {}
+    @asynccontextmanager
+    async def mocked_client(name):
+        def respond(request):
+            seen[name] = json.loads(request.content)
+            return httpx.Response(200, json={"results": []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    names = ["tavily", "exa"]
+    with (patch.dict(providers.REGISTRY, {name: REAL[name] for name in names}),
+          patch.object(providers, "client_for", mocked_client)):
+        await server.web_search("MCP", providers=names, exclude_domains=["spam.org"])
+        assert seen["tavily"]["exclude_domains"] == seen["exa"]["excludeDomains"] == ["spam.org"]
+        await server.web_search("MCP", providers=names)
+        assert "exclude_domains" not in seen["tavily"] and "excludeDomains" not in seen["exa"]
+
+
+@case("CLI search 支持中文逗号和排除站点")
+def t_exclude_cli():
+    import io
+    from contextlib import redirect_stdout
+    from . import cli
+
+    output = io.StringIO()
+    with redirect_stdout(output):
+        try:
+            cli.main(["search", "MCP", "--mode", "free", "--exclude-domains", "ads.org，example.com"])
+        except SystemExit as exc:
+            assert exc.code == 0
+    assert "排除站点=ads.org, example.com" in output.getvalue()
+    assert "docs.example.com/page" not in output.getvalue()
+
+
 @case("站点过滤和转载折叠都先于门禁：有 4 条原始命中不等于覆盖足够")
 async def t_gate_filters_and_folds_first():
     from . import config, providers, server, usage
@@ -2455,7 +2868,7 @@ async def t_gate_filters_and_folds_first():
         with config.use_settings(FREE_PROVIDERS=(source,), ADAPTIVE_ROUTING=False):
             with patch.dict(providers.REGISTRY, {source: (capture, original[1])}):
                 reply = await server.web_search(query, max_results=4, domains=domains)
-        assert _keyed() == ["volcengine", "querit", "tavily"], (off_site, FAKES.calls)
+        assert _keyed() == FIRST_KEYED_BATCH, (off_site, FAKES.calls)
         event = usage.read_events(1)[-1]
         call = next(c for c in event["calls"] if c["p"] == source)
         assert (call["n"], call["filtered_n"]) == (4, 0 if off_site else 4), call
@@ -2577,6 +2990,56 @@ def t_chinese_term_budget():
     assert len(terms) <= 33, len(terms)
 
 
+@case("先按相关性选页面，避免无关官网挤满前几条；不因展示条数少而付费补搜")
+async def t_relevance_before_cutoff():
+    from . import config, providers, server
+    from .providers.base import SearchResult
+
+    async def search(client, key, query, maximum):
+        return [
+            SearchResult("parallel", f"https://docs.python.org/{i}", "Python", rank=i)
+            for i in range(4)
+        ] + [
+            SearchResult("parallel", f"https://example.org/{i}", "Rust", rank=4+i)
+            for i in range(4)
+        ]
+
+    with config.use_settings(FREE_PROVIDERS=("parallel",)), patch.dict(
+        providers.REGISTRY, {"parallel": (search, None)}
+    ):
+        text = await server.web_search("Rust", max_results=8, total_results=3)
+    assert "本地门禁通过" in text and not _keyed()
+    assert "docs.python.org/" not in text and all(f"example.org/{i}" in text for i in range(3))
+
+
+@case("同页第二家提供相关摘要时，优先展示该证据，不被无关长文挤掉")
+async def t_relevance_excerpt():
+    from . import config, providers, server
+    from .providers.base import SearchResult
+
+    async def unrelated(client, key, query, maximum):
+        return [SearchResult("parallel", "https://example.org/guide", "Guide", "Contents " * 100)]
+
+    async def matching(client, key, query, maximum):
+        return [SearchResult("keenable", "https://example.org/guide", "Guide", "Rust ownership rules")]
+
+    with config.use_settings(SEARCH_EXCERPT_MAX_CHARS=36), patch.dict(
+        providers.REGISTRY, {"parallel": (unrelated, None), "keenable": (matching, None)}
+    ):
+        text = await server.web_search("Rust", providers=["parallel", "keenable"], search_mode="free")
+    assert "keenable: Rust ownership rules" in text
+    assert "来源: parallel, keenable" in text and "有效证据=1" in text
+
+
+@case("同一官方主机的多页不能报成多个官方来源；区分全量与展示覆盖")
+async def t_relevance_site_counts():
+    from . import config, server
+    with config.use_settings(OFFICIAL_SOURCE_DOMAINS=("example.com",)):
+        text = await server.web_search("MCP", search_mode="free", total_results=1)
+    assert "官方域名页面=3" in text and "官方主机数=1" in text
+    assert "全量候选" in text and "本次展示" in text and "3 个官方一手来源" not in text
+
+
 @case("官方一手来源：同源数下排在前面，且被标注")
 def t_official_boost():
     from .providers.base import merge_results, SearchResult
@@ -2655,20 +3118,21 @@ async def t_client_reuse():
 def t_adaptive_routing():
     from . import config, routing
 
-    names = ["baidu", "volcengine", "querit"]
+    # 三家都属于同一地域和验证档，首家即使表现较差也只能退一位。
+    names = ["exa", "tavily", "querit"]
     assert routing._adaptive_order(names, {}) == names
     # 单边没有足够样本：不能凭印象越过它。
-    assert routing._adaptive_order(names, {"volcengine": {"calls": 3, "ok_rate": 1.0}}) == names
-    assert routing._adaptive_order(names, {"volcengine": {"calls": 20, "ok_rate": 1.0}}) == names
+    assert routing._adaptive_order(names, {"tavily": {"calls": 3, "ok_rate": 1.0}}) == names
+    assert routing._adaptive_order(names, {"tavily": {"calls": 20, "ok_rate": 1.0}}) == names
     stats = {
-        "baidu": {"calls": 10, "ok_rate": 0.0},
-        "volcengine": {"calls": 20, "ok_rate": 1.0},
+        "exa": {"calls": 10, "ok_rate": 0.0},
+        "tavily": {"calls": 20, "ok_rate": 1.0},
         "querit": {"calls": 20, "ok_rate": 1.0},
     }
-    assert routing._adaptive_order(names, stats) == ["volcengine", "baidu", "querit"]
+    assert routing._adaptive_order(names, stats) == ["tavily", "exa", "querit"]
     # 即使样本会改变顺序，关掉开关后仍按静态顺序。
     with config.use_settings(ADAPTIVE_ROUTING=False), patch.object(routing, "_load_stats", return_value=stats):
-        ordered, _ = routing.order_escalation("中国最新的人工智能政策")
+        ordered, _ = routing.order_escalation("OpenAI 最新 API 价格")
         assert ordered[:3] == names, ordered
 
 
@@ -2677,7 +3141,11 @@ def t_adaptive_empty_and_slow():
     from . import config, routing, usage
 
     ordered = ["volcengine", "querit", "tavily", "exa"]
-    with config.use_settings(ADAPTIVE_ROUTING=True, ADAPTIVE_MIN_CALLS=5, PAID_PROVIDERS=tuple(ordered)):
+    # 固定两个组的成员，让火山和 Querit 可以按延迟比较。
+    with config.use_settings(
+        ADAPTIVE_ROUTING=True, ADAPTIVE_MIN_CALLS=5, PAID_PROVIDERS=tuple(ordered),
+        DOMESTIC_PROVIDERS=("baidu", "volcengine", "querit"), GLOBAL_PROVIDERS=("tavily", "exa"),
+    ):
         # 使用真实日志格式构建统计，固定耗时，既不外连也不依赖运行机器的时钟精度。
         for _ in range(10):
             usage.log_event({"tool": "web_search", "calls": [
@@ -2719,7 +3187,7 @@ def t_adaptive_no_cross_region():
         ordered, decision = routing.order_escalation("中国最新的人工智能政策")
         assert routing._adaptive_order(["baidu", "tavily"], stats) == ["baidu", "tavily"]
     assert decision.region == "domestic"
-    assert ordered[:3] == ["volcengine", "baidu", "querit"] and ordered.index("tavily") > ordered.index("bocha"), ordered
+    assert ordered[:3] == ["volcengine", "baidu", "yuanbao"] and ordered.index("tavily") > ordered.index("bocha"), ordered
 
 
 @case("usage.provider_stats：只统计真的发出过请求的记录")

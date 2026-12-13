@@ -130,7 +130,8 @@ class CheckDistTests(unittest.TestCase):
         private = (".env", ".env.local", ".env.production.local", "keys.json", "state.db", "state.db-shm",
                    "state.db-wal", "state.db-journal", "usage.jsonl", "usage.jsonl.1", "debug.log.2",
                    ".key-state.json", "key-state.json", "usage-counters.json", "key-state.json.migrated",
-                   "usage-counters.json.migrated", "custom-state.migrated")
+                   "usage-counters.json.migrated", "custom-state.migrated", ".env~", "keys.json.bak",
+                   ".aggregate-search/settings", "local.env", "usage.jsonl.2", "state.db.bak")
         for files, write in ((self.source, self.write_source), (self.binary, self.write_wheel)):
             for prefix in ("", "nested/local/"):
                 for name in private:
@@ -138,4 +139,18 @@ class CheckDistTests(unittest.TestCase):
                         write({**files, prefix + name: b""})
                         with self.assertRaisesRegex(DistError, "private file"):
                             check_dist(self.directory)
+            write(files)
+
+    def test_configuration_templates_cannot_ship_live_values(self):
+        examples = {
+            "aggregate_search/templates/env.example": b"# sample\nEXA_API_KEY=fixture\n",
+            "aggregate_search/templates/keys.example.json": b'{"tinyfish":["fixture"]}',
+        }
+        for files, write in ((self.source, self.write_source), (self.binary, self.write_wheel)):
+            for name, value in examples.items():
+                with self.subTest(archive=write.__name__, member=name):
+                    write({**files, name: value})
+                    with self.assertRaisesRegex(DistError, "template") as exc:
+                        check_dist(self.directory)
+                    self.assertNotIn("fixture", str(exc.exception))
             write(files)

@@ -29,13 +29,34 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial, wraps
+from ipaddress import IPv6Address
 from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import unquote
 
 
 # 在读任何文件之前截取客户端环境；.env 不写回 os.environ。
 _CLIENT_ENV = dict(os.environ)
 _HOME_OVERRIDE: str = _CLIENT_ENV.get("AGGREGATE_SEARCH_HOME", "").strip().strip("\"'")
+
+
+def prepare_proxy_env() -> None:
+    """仅在服务/命令启动时规范本进程的 NO_PROXY，保留代理选择和其它规则。"""
+    # HTTPX 将 ::1/128 转成 all://[::1/128]，导致客户端在发出请求前报端口错误。
+    # /128 等价于单个 IPv6 地址。不能去掉其它网络前缀，否则会改变绕过代理的范围。
+    for name in ("NO_PROXY", "no_proxy"):
+        value = os.environ.get(name, "")
+        if "/128" not in value:
+            continue
+        entries = value.split(",")
+        for i, entry in enumerate(entries):
+            host, slash, prefix = entry.strip().rpartition("/")
+            if slash and prefix == "128":
+                try:
+                    entries[i] = str(IPv6Address(host))
+                except ValueError:
+                    pass
+        os.environ[name] = ",".join(entries)
 
 
 def _resolve_home() -> Path:
@@ -248,6 +269,7 @@ _SPLIT = re.compile(r"[,\n;]+")
 # 每家 key 的候选环境变量名，靠前的优先（复数形式用于多 key）
 _KEY_ENV_NAMES: dict[str, list[str]] = {
     "tavily": ["TAVILY_API_KEYS", "TAVILY_API_KEY"],
+    "linkup": ["LINKUP_API_KEYS", "LINKUP_API_KEY"],
     "querit": ["QUERIT_API_KEYS", "QUERIT_API_KEY"],
     "firecrawl": ["FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY"],
     "ollama": ["OLLAMA_API_KEYS", "OLLAMA_API_KEY"],
@@ -258,6 +280,7 @@ _KEY_ENV_NAMES: dict[str, list[str]] = {
     "volcengine": ["VOLCENGINE_API_KEYS", "VOLCENGINE_API_KEY"],
     "parallel": ["PARALLEL_API_KEYS", "PARALLEL_API_KEY"],
     "anysearch": ["ANYSEARCH_API_KEYS", "ANYSEARCH_API_KEY"],
+    "tinyfish": ["TINYFISH_API_KEYS", "TINYFISH_API_KEY"],
     "keenable": ["KEENABLE_API_KEYS", "KEENABLE_API_KEY"],
     "youcom": ["YDC_API_KEYS", "YDC_API_KEY", "YOUCOM_API_KEYS", "YOUCOM_API_KEY"],
     "baidu": ["BAIDU_API_KEYS", "BAIDU_API_KEY"],
@@ -395,13 +418,13 @@ def _state_path(env: Mapping[str, str], env_name: str, default_name: str) -> Pat
     if path.drive or path.root:
         # Windows 上 `\state.json`（没盘符）和 `D:state.json`（没斜杠）都不算绝对路径，
         # 直接拼接会落到盘根或另一个盘的当前目录，位置难以预料。
-        _warn(f"配置 {env_name}={raw!r} 不是完整的绝对路径，已改用默认位置 {CONFIG_DIR / default_name}")
+        _warn(f"配置 {env_name} 不是完整的绝对路径，已改用默认文件 {default_name}")
         return CONFIG_DIR / default_name
     return CONFIG_DIR / path
 
 
 def _parse_limits(raw: str, env_name: str) -> dict[str, int]:
-    """`baidu:90,tavily:30` -> {"baidu": 90, "tavily": 30}；0 表示不限。"""
+    """`baidu:40,tavily:30` -> {"baidu": 40, "tavily": 30}；0 表示不限。"""
     limits: dict[str, int] = {}
     for part in _split(raw):
         name, sep, value = part.replace("=", ":").partition(":")
@@ -411,7 +434,7 @@ def _parse_limits(raw: str, env_name: str) -> dict[str, int]:
         except ValueError:
             number = -1
         if not sep or name not in _KNOWN_PROVIDERS or number < 0:
-            _warn(f"配置 {env_name} 中有条目无法识别（应为 厂商:次数，如 baidu:90），已忽略")
+            _warn(f"配置 {env_name} 中有条目无法识别（应为 厂商:次数，如 baidu:40），已忽略")
             continue
         limits[name] = number
     return limits
@@ -425,6 +448,7 @@ class RuntimeSettings:
     API_KEYS: Mapping[str, tuple[str, ...]] = field(repr=False)
     SEARXNG_BASE_URL: str
     FIRECRAWL_BASE_URL: str
+    EXA_SEARCH_TYPE: str
     SEARCH_PROVIDERS_LIMIT: tuple[str, ...]
     SEARCH_PROXY: str = field(repr=False)
     SEARCH_PROXY_ALL: bool
@@ -433,6 +457,12 @@ class RuntimeSettings:
     ENABLE_KEYLESS: bool
     DEFAULT_MAX_RESULTS: int
     SEARCH_TIMEOUT: float
+    SOURCE_FAILURE_THRESHOLD: int
+    SOURCE_PAUSE_SECONDS: int
+    SEARCH_RESPONSE_MAX_BYTES: int
+    SEARCH_RESPONSE_MAX_TOKENS: int
+    FETCH_BATCH_CONCURRENCY: int
+    FETCH_BATCH_KEYED_LIMIT: int
     FETCH_MAX_CHARS: int
     FETCH_CACHE_MAX_CHARS: int
     SEARCH_EXCERPT_MAX_CHARS: int
@@ -512,11 +542,17 @@ def _build_settings(
             defaults = {**defaults, **getattr(previous, name)}
         return MappingProxyType({**defaults, **_parse_limits(text(name), name)})
 
+    token_limit = number("SEARCH_RESPONSE_MAX_TOKENS", 0, int, minimum=0)
+    exa_type = text("EXA_SEARCH_TYPE", "auto").lower()
+    if exa_type not in ("auto", "lite"):
+        exa_type = previous.EXA_SEARCH_TYPE if previous else "auto"
+        _warn(f"配置 EXA_SEARCH_TYPE 仅支持 auto / lite，已使用 {exa_type}")
     return RuntimeSettings(
         revision=revision,
         API_KEYS=MappingProxyType({name: _keys_for(name, dotenv, json_keys) for name in _KEY_ENV_NAMES}),
         SEARXNG_BASE_URL=text("SEARXNG_BASE_URL").rstrip("/"),
         FIRECRAWL_BASE_URL=text("FIRECRAWL_BASE_URL", "https://api.firecrawl.dev").rstrip("/"),
+        EXA_SEARCH_TYPE=exa_type,
         SEARCH_PROVIDERS_LIMIT=tuple(names("SEARCH_PROVIDERS")),
         SEARCH_PROXY=text("SEARCH_PROXY"),
         SEARCH_PROXY_ALL=flag("SEARCH_PROXY_ALL", False),
@@ -525,6 +561,12 @@ def _build_settings(
         ENABLE_KEYLESS=flag("ENABLE_KEYLESS", False),
         DEFAULT_MAX_RESULTS=number("MAX_RESULTS", 5, int, minimum=1),
         SEARCH_TIMEOUT=number("SEARCH_TIMEOUT", 15.0, float, minimum=1.0),
+        SOURCE_FAILURE_THRESHOLD=number("SOURCE_FAILURE_THRESHOLD", 3, int, minimum=0),
+        SOURCE_PAUSE_SECONDS=number("SOURCE_PAUSE_SECONDS", 60, int, minimum=0),
+        SEARCH_RESPONSE_MAX_BYTES=number("SEARCH_RESPONSE_MAX_BYTES", 32768, int, minimum=1024),
+        SEARCH_RESPONSE_MAX_TOKENS=max(512, token_limit) if token_limit else 0,
+        FETCH_BATCH_CONCURRENCY=min(8, number("FETCH_BATCH_CONCURRENCY", 3, int, minimum=1)),
+        FETCH_BATCH_KEYED_LIMIT=number("FETCH_BATCH_KEYED_LIMIT", 2, int, minimum=0),
         FETCH_MAX_CHARS=number("FETCH_MAX_CHARS", 20000, int, minimum=1000),
         FETCH_CACHE_MAX_CHARS=number("FETCH_CACHE_MAX_CHARS", 100000, int, minimum=1000),
         SEARCH_EXCERPT_MAX_CHARS=number("SEARCH_EXCERPT_MAX_CHARS", 6000, int, minimum=100),
@@ -538,15 +580,15 @@ def _build_settings(
         FETCH_KEYED_FALLBACKS=number("FETCH_KEYED_FALLBACKS", 2, int, minimum=0),
         SEARCH_MODE=mode,
         SEARCH_NO_ACCOUNT_KEYS=locked,
-        FREE_PROVIDERS=tuple(names("FREE_PROVIDERS", "parallel,keenable,anysearch")),
+        FREE_PROVIDERS=tuple(names("FREE_PROVIDERS", "keenable,parallel,anysearch")),
         ANON_KEY_FALLBACK=flag("ANON_KEY_FALLBACK", True),
         PAID_PROVIDERS=tuple(names(
             "PAID_PROVIDERS",
-            "volcengine,querit,tavily,exa,firecrawl,jina,baidu,"
-            "yuanbao,zhipu,bocha,brave,ollama,youcom,parallel,keenable,anysearch",
+            "tinyfish,exa,tavily,querit,baidu,volcengine,firecrawl,jina,"
+            "yuanbao,zhipu,bocha,brave,ollama,youcom,parallel,keenable,anysearch,linkup",
         )),
         UNVERIFIED_PROVIDERS=frozenset(names(
-            "UNVERIFIED_PROVIDERS", "yuanbao,zhipu,bocha,brave,ollama,youcom,perplexity,searxng",
+            "UNVERIFIED_PROVIDERS", "yuanbao,zhipu,bocha,brave,ollama,youcom,perplexity,searxng,linkup",
         )),
         ADAPTIVE_ROUTING=flag("ADAPTIVE_ROUTING", True),
         ADAPTIVE_MIN_CALLS=number("ADAPTIVE_MIN_CALLS", 5, int, minimum=1),
@@ -554,8 +596,8 @@ def _build_settings(
         ADAPTIVE_GOOD_RATE=number("ADAPTIVE_GOOD_RATE", 0.95, float, minimum=0.0),
         ESCALATE_EXCLUDE=frozenset(names("ESCALATE_EXCLUDE", "perplexity")),
         REGION_ROUTING=text("REGION_ROUTING", "auto").lower(),
-        DOMESTIC_PROVIDERS=tuple(names("DOMESTIC_PROVIDERS", "baidu,volcengine,querit,yuanbao,zhipu,bocha")),
-        GLOBAL_PROVIDERS=tuple(names("GLOBAL_PROVIDERS", "tavily,exa,firecrawl,jina")),
+        DOMESTIC_PROVIDERS=tuple(names("DOMESTIC_PROVIDERS", "baidu,volcengine,yuanbao,zhipu,bocha")),
+        GLOBAL_PROVIDERS=tuple(names("GLOBAL_PROVIDERS", "exa,tavily,querit,firecrawl,jina")),
         DOMESTIC_QUERY_TERMS=tuple(terms("DOMESTIC_QUERY_TERMS", "中国,国内,大陆,中美,北京,上海,广州,深圳,杭州,成都,重庆,武汉,西安,南京,天津,苏州,国务院,工信部,发改委,国产,人民币,沪深,A股,微信,支付宝,淘宝,天猫,京东,抖音,快手,B站,哔哩哔哩,知乎,小红书,百度,阿里,腾讯,字节跳动,华为,小米,比亚迪,宁德时代")),
         GLOBAL_QUERY_TERMS=tuple(terms("GLOBAL_QUERY_TERMS", "美国,中美,英国,加拿大,欧洲,欧盟,日本,韩国,新加坡,印度,澳大利亚,俄罗斯,美元,美股,纳斯达克,硅谷,OpenAI,Anthropic,Google,Microsoft,Meta,NVIDIA,Apple,Amazon,Tesla,GitHub,Linux,Kubernetes,Docker,React,Vue,Python,Java,Rust,Go,Node.js,AWS,Azure,GCP,Cloudflare")),
         AUTO_ESCALATE_MAX=number("AUTO_ESCALATE_MAX", 3, int, minimum=0),
@@ -569,9 +611,9 @@ def _build_settings(
         RATE_COOLDOWN=number("RATE_COOLDOWN", 60, int, minimum=1),
         USAGE_LOG=flag("USAGE_LOG", True),
         USAGE_LOG_MAX_MB=number("USAGE_LOG_MAX_MB", 5.0, float, minimum=0.1),
-        # 百度超出免费额度后按量计费，内置一个留了余量的默认上限。
-        DAILY_LIMITS=limits("DAILY_LIMITS", {"baidu": 90}),
-        MONTHLY_LIMITS=limits("MONTHLY_LIMITS", {}),
+        # 对百度和火山预留余量。和其它本地上限一致，按 Key 指纹独立计数。
+        DAILY_LIMITS=limits("DAILY_LIMITS", {"baidu": 40}),
+        MONTHLY_LIMITS=limits("MONTHLY_LIMITS", {"volcengine": 450}),
     )
 
 
@@ -587,11 +629,20 @@ def check_provider_names(settings: RuntimeSettings | None = None, json_keys=None
     json_keys = _JSON_KEYS if json_keys is None else json_keys
     problems: list[str] = []
 
+    def display(names) -> str:
+        # 厂商名会被归一成小写。只回显短的拼写提示，隐藏误填到名单里的凭据。
+        protected = [secret.casefold() for secret in settings.secrets]
+        return ", ".join(sorted({
+            name if re.fullmatch(r"[\w-]{1,24}", name) and
+                    not any(secret in name.casefold() for secret in protected) else "***"
+            for name in names
+        }))
+
     def check_list(label: str, names, extra: frozenset[str] = frozenset()) -> None:
         unknown = [name for name in names if name and name not in _KNOWN_PROVIDERS | extra]
         if not unknown:
             return
-        message = f"配置 {label} 里的厂商标识无法识别：{', '.join(sorted(set(unknown)))}（拼写有误？）"
+        message = f"配置 {label} 里的厂商标识无法识别：{display(unknown)}（拼写有误？）"
         problems.append(message)
 
     for label, names in (
@@ -608,17 +659,17 @@ def check_provider_names(settings: RuntimeSettings | None = None, json_keys=None
     for label, limits in (("DAILY_LIMITS", settings.DAILY_LIMITS), ("MONTHLY_LIMITS", settings.MONTHLY_LIMITS)):
         check_list(label, list(limits))
     # 抓取后端只允许真正支持抓取的那几家
-    fetch_names = {"tavily", "keenable", "firecrawl", "ollama", "exa", "jina", "parallel"}
+    fetch_names = {"tavily", "keenable", "firecrawl", "ollama", "exa", "jina", "parallel", "linkup", "tinyfish"}
     bad_fetch = [name for name in settings.FETCH_PREFERRED if name and name not in fetch_names]
     if bad_fetch:
         problems.append(
-            f"配置 WEB_FETCH_PROVIDER 里的厂商不支持抓取：{', '.join(sorted(set(bad_fetch)))}"
+            f"配置 WEB_FETCH_PROVIDER 里的厂商不支持抓取：{display(bad_fetch)}"
             f"（可选：{', '.join(sorted(fetch_names))}）"
         )
     # keys.json 里写了不存在的厂商，多半也是拼错了
     bad_json = [name for name in json_keys if name not in _KNOWN_PROVIDERS]
     if bad_json:
-        problems.append(f"keys.json 里的厂商标识无法识别：{', '.join(sorted(set(bad_json)))}（拼写有误？）")
+        problems.append(f"keys.json 里的厂商标识无法识别：{display(bad_json)}（拼写有误？）")
 
     for message in dict.fromkeys(problems):
         _warn(message)
@@ -672,6 +723,18 @@ def redaction_secrets() -> tuple[str, ...]:
     if current is live:
         return live.secrets
     return tuple(sorted(set(current.secrets) | set(live.secrets), key=len, reverse=True))
+
+
+def contains_credential(*values: str) -> bool:
+    """在预占或外发前检查误粘到参数中的本机凭据，包含一层 URL 编码。"""
+    secrets = redaction_secrets()
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        decoded = unquote(value) if "%" in value else value
+        if any(key in value or key in decoded for key in secrets):
+            return True
+    return False
 
 
 def reload_if_changed() -> bool:

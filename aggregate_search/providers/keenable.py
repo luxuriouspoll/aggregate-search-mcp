@@ -74,7 +74,7 @@ def _parse_structured(payload: dict, max_results: int) -> list[SearchResult]:
             source="keenable",
             url=text_of(item.get("url")),
             title=text_of(item.get("title")),
-            snippet="\n".join(part for part in (text_of(x) for x in snippets[:3]) if part)[:1200],
+            snippet=brief("\n".join(part for part in (text_of(x) for x in snippets[:3]) if part), 1200),
             rank=len(results),
             published=text_of(item.get("published") or item.get("published_at")),
         ))
@@ -110,7 +110,7 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
             source="keenable",
             url=url.group(1).strip(),
             title=title.group(1).strip() if title else "",
-            snippet=snippet[:1200],
+            snippet=brief(snippet, 1200),
             rank=len(results),
             published=published.group(1).strip() if published else "",
         ))

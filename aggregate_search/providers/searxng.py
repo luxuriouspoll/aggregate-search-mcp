@@ -66,4 +66,4 @@ def _engines(item: dict) -> tuple[str, ...]:
         values = [values]
     if not isinstance(values, list):
         return ()
-    return tuple(dict.fromkeys(v[:80] for v in values[:20] if isinstance(v, str) and v.strip()))
+    return tuple(dict.fromkeys(brief(v, 80) for v in values[:20] if isinstance(v, str) and v.strip()))

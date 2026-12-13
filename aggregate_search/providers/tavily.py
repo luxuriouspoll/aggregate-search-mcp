@@ -18,11 +18,17 @@ from .base import (
     post_json,
     text_of,
     wants_domains,
+    wants_excluded_domains,
     wants_time,
 )
 
 SEARCH_URL = "https://api.tavily.com/search"
 EXTRACT_URL = "https://api.tavily.com/extract"
+
+
+def _headers(key: str) -> dict[str, str] | None:
+    # https://docs.tavily.com/documentation/keyless 账号请求由 post_json 添加 Bearer。
+    return None if key else {"X-Tavily-Access-Mode": "keyless"}
 
 
 async def search(client: httpx.AsyncClient, key: str, query: str, max_results: int) -> list[SearchResult]:
@@ -37,7 +43,9 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
     domains = wants_domains()
     if domains:
         payload["include_domains"] = list(domains[:20])
-    data = await post_json(client, SEARCH_URL, key=key, payload=payload)
+    if excluded := wants_excluded_domains():
+        payload["exclude_domains"] = list(excluded)
+    data = await post_json(client, SEARCH_URL, key=key, headers=_headers(key), payload=payload)
     return [
         SearchResult(
             source="tavily",
@@ -52,7 +60,7 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
 
 
 async def fetch(client: httpx.AsyncClient, key: str, url: str) -> FetchResult:
-    data = await post_json(client, EXTRACT_URL, key=key, payload={"urls": [url]})
+    data = await post_json(client, EXTRACT_URL, key=key, headers=_headers(key), payload={"urls": [url]})
     results = as_items(data, "results")
     if not results:
         failed = data.get("failed_results")

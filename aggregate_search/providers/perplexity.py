@@ -18,6 +18,7 @@ from .base import (
     SearchResult,
     as_dict,
     as_items,
+    brief,
     date_metadata,
     normalized_urls,
     post_json,
@@ -76,7 +77,7 @@ def _evidence(data: dict, query: str, limit: int) -> list[SearchResult]:
             return
         seen.add(key)
         results.append(SearchResult(
-            source="perplexity", url=url, title=text_of(title), snippet=text_of(snippet)[:1200],
+            source="perplexity", url=url, title=text_of(title), snippet=brief(text_of(snippet), 1200),
             rank=len(results), published=text_of(published), dates=dates,
         ))
 

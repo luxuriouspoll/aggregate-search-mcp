@@ -35,6 +35,7 @@ _QUOTA_HINTS = (
     "quota",
     "credit",
     "insufficient",
+    "not have enough funds",
     "out of",
     "余额",
     "额度",

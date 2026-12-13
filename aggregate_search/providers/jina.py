@@ -56,13 +56,13 @@ async def search(client: httpx.AsyncClient, key: str, query: str, max_results: i
             continue
         description = str(item.get("description") or "").strip()
         content = str(item.get("content") or "").strip()
-        snippet = description or re.sub(r"\s+", " ", content)[:600]
+        snippet = description or re.sub(r"\s+", " ", content)
         results.append(
             SearchResult(
                 source="jina",
                 url=url,
                 title=str(item.get("title") or "").strip(),
-                snippet=snippet[:600],
+                snippet=brief(snippet, 600),
                 rank=len(results),
                 published=text_of(item.get("publishedTime")),
                 dates=date_metadata(source_date=item.get("date")),
