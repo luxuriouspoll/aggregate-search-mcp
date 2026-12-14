@@ -11,7 +11,7 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
-**0.6.1 is an unreleased development build.** It adds runtime and on-disk version diagnostics, local process discovery and isolated development profiles. The Git installation below uses the published v0.6.0 tag. The default transport is still stdio.
+**The source tree is at 0.6.2.** It includes the 0.6.1 version checks, local instance discovery and isolated development profiles, plus opt-in side-by-side upgrades and rollback. The Git installation below uses the published v0.6.0 tag. The default transport is still stdio.
 
 Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.0** from its Git tag.
 
@@ -19,9 +19,11 @@ Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation
 uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'
 ```
 
-For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. The development build adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
+For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. Version 0.6.1 adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
 
-In 0.6.1, use `aggregate-search instances --json` to check registered services and unregistered launcher candidates. Add `--registered-only` to inspect just the current configuration directory. Unregistered clients have unknown versions. For each running client, `web_status` compares a startup fingerprint with the current Python source. A mismatch calls for a reconnect. No processes are restarted automatically.
+From 0.6.1, use `aggregate-search instances --json` to check registered services and unregistered launcher candidates. Add `--registered-only` to inspect just the current configuration directory. Unregistered clients have unknown versions. For each running client, `web_status` compares a startup fingerprint with the current Python source. A mismatch calls for a reconnect. No processes are restarted automatically.
+
+With a separate, unmarked 0.6.2 installation and uv, use `aggregate-search managed check 0.6.0` to inspect a published wheel. `managed upgrade VERSION` verifies the digest, installs into a fresh environment and runs offline tests before switching. Only clients explicitly configured with `managed run` (stdio) follow this selection after reconnecting. Use `managed status` to see both versions and `managed rollback` to revalidate and switch back. The first install has no rollback target. Settings, usage data and existing installs stay in place. For a version without a GitHub Release, pass `--wheel PATH --sha256 HEX` from a trusted build. See the [upgrade guide](docs/upgrade.md).
 
 Version 0.6.0 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.0` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 

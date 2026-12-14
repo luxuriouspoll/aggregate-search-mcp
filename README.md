@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **当前开发版 0.6.1，尚未发布。** 新增代码变更提醒、`aggregate-search instances` 和[开发环境隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.0。
+> **源码版 0.6.2** 新增可选的[升级预检、独立安装与回滚](docs/upgrade.md)，并包含 0.6.1 的[版本提醒、实例检查和开发隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.0。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -129,7 +129,9 @@ aggregate-search search "MCP 是什么" --mode free  # 真实匿名搜索
 
 ### 升级与卸载
 
-已有 uv 全局安装的用户，只需就地升级；保留 MCP 注册项和 `aggregate-search path` 指向的配置目录。**Windows 上请先断开所有连着它的客户端（如 ZCode、Codex、dsh 等）**，避免文件占用报 `拒绝访问 (os error 5)`，然后任选其一：
+**可选的独立升级**适用于同时连接多个客户端的用户。0.6.2 起，`aggregate-search managed check` 可预检指定的发行包，`managed upgrade` 在新环境安装并通过离线自测后才会切换，`managed rollback` 切回上一环境。只有配置为 `managed run` 的客户端会跟随切换。参见[一次性设置与回滚说明](docs/upgrade.md)。
+
+**常规就地升级**沿用原有的 uv 全局工具，保留 MCP 注册项和 `aggregate-search path` 指向的配置目录。**Windows 上请先断开所有连着它的客户端（如 ZCode、Codex、dsh 等）**，避免文件占用报 `拒绝访问 (os error 5)`，然后任选其一：
 
 | 目标 | 命令 |
 |---|---|
@@ -481,6 +483,7 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 | `aggregate-search init` | 生成配置目录和 `.env` 模板（已有的不覆盖） |
 | `aggregate-search init --from 路径` | 从已有的 `.env` 导入 |
 | `aggregate-search path` | 显示配置目录 |
+| `aggregate-search managed --help` | 0.6.2 新增。管理独立版本，支持预检、升级、回滚与 stdio 启动。仅限本机 CLI |
 | `aggregate-search instances [--json] [--registered-only]` | 0.6.1 新增。核验当前配置目录登记的实例，并尽力识别本机未登记的旧启动器。不会重启或终止进程 |
 | `aggregate-search status` | 显示这个新进程读取的配置、Key、用量和抓取顺序；确认常驻服务当前限额请用 `web_status` |
 | `aggregate-search reset-cooldown <厂商> [--apply]` | 默认只预览；加 `--apply` 才清除该厂商有效的账号 Key 冷却，包括已移出配置的旧指纹。不会清除日/月用量或匿名限流 |
@@ -763,6 +766,7 @@ aggregate_search/
   health.py         搜索和抓取分别累计网络故障，暂停与恢复探测
   runtime_info.py   比较进程启动快照、磁盘源码和安装元数据
   instances.py      登记服务生命周期，核对进程身份并清理失效记录
+  upgrade.py        可选的版本预检、并排安装、切换与回滚
   budget.py         完整响应的 UTF-8 字节和可选 token 预算
   reading.py        长文分段/聚焦阅读与 GitHub 仓库 README 直取
   excerpts.py       共享摘录预算三段式分配与差异片段合并
@@ -775,6 +779,7 @@ aggregate_search/
 README_EN.md        英文说明（安装、客户端接入、配置速查与离线评测概述）
 docs/usage-guide.md 安装、升级与首次实搜手把手指南
 docs/development.md 隔离开发及检查常驻实例
+docs/upgrade.md     独立版本的安装、升级、重连与回滚
 evals/              34 题离线快照评测集、基线与结果报告
 tests/              专项回归测试，使用模拟响应和隔离配置
 scripts/            发行包（sdist / wheel）校验与离线评测脚本
@@ -848,7 +853,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.1 开发版、升级说明和历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.1 和 0.6.2 的变化、升级说明及历史版本。
 
 ## 许可
 

@@ -39,7 +39,8 @@ class CheckDistTests(unittest.TestCase):
         self.source = {**common, "PKG-INFO": metadata, f"{self.egg}/entry_points.txt": ENTRY_POINTS,
                        "LICENSE": b"MIT", "pyproject.toml": b"[project]\n", "README.md": b"readme", "README_EN.md": b"english",
                        "CHANGELOG.md": b"changes", "docs/usage-guide.md": b"guide",
-                       "docs/development.md": b"dev guide", "scripts/init_dev.py": b"# dev setup"}
+                       "docs/development.md": b"dev guide", "docs/upgrade.md": b"upgrade",
+                       "scripts/init_dev.py": b"# dev setup"}
         self.binary = {**common, f"{self.info}/METADATA": metadata, f"{self.info}/entry_points.txt": ENTRY_POINTS,
                        f"{self.info}/RECORD": b"", f"{self.info}/WHEEL": b"Wheel-Version: 1.0\n"}
         self.write_source(self.source)
@@ -132,7 +133,8 @@ class CheckDistTests(unittest.TestCase):
                    "state.db-wal", "state.db-journal", "usage.jsonl", "usage.jsonl.1", "debug.log.2",
                    ".key-state.json", "key-state.json", "usage-counters.json", "key-state.json.migrated",
                    "usage-counters.json.migrated", "custom-state.migrated", ".env~", "keys.json.bak",
-                   ".aggregate-search/settings", ".aggregate-search-dev", "local.env", "usage.jsonl.2", "state.db.bak")
+                   ".aggregate-search/settings", ".aggregate-search-dev", ".aggregate-search-versions/active.json",
+                   "local.env", "usage.jsonl.2", "state.db.bak")
         for files, write in ((self.source, self.write_source), (self.binary, self.write_wheel)):
             for prefix in ("", "nested/local/"):
                 for name in private:

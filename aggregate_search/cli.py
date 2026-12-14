@@ -5,6 +5,7 @@
     aggregate-search path           显示配置目录位置
     aggregate-search status         查看各家 key、冷却与用量
     aggregate-search instances      检查运行中的 MCP 实例和代码版本（--json / --registered-only）
+    aggregate-search managed        可选的独立版本预检、升级、回滚和 stdio 启动
     aggregate-search reset-cooldown 厂商 [--apply]  预览或清除该厂商的本地账号冷却
     aggregate-search search 关键词   直接搜一次（--mode / --region / --providers / --time-range / --domains / --exclude-domains / --exa-search-type）
     aggregate-search fetch URL      抓取网页正文
@@ -321,6 +322,7 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--from", dest="source", metavar=".env路径", help="从已有的 .env 文件导入")
 
     sub.add_parser("path", help="显示配置目录位置")
+    sub.add_parser("managed", help="管理独立安装的版本（用 managed --help 查看子命令）")
 
     p = sub.add_parser("status", help="查看各家 key、冷却、用量和抓取顺序")
     p.add_argument("--usage", dest="days", type=int, default=0, metavar="天数", help="附带近 N 天使用记录")
@@ -372,6 +374,9 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     _prepare_streams()
+    if argv and argv[0] == "managed":
+        from .upgrade import main as managed
+        sys.exit(managed(argv[1:]))
     if not argv or argv[0] == "serve":
         # MCP 客户端走这里。stdio 时 stdout 是协议通道，这条路径上不能往 stdout 打印任何东西。
         transport, host, port = "stdio", "127.0.0.1", 8000

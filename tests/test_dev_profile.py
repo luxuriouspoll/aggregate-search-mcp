@@ -91,3 +91,9 @@ class DevProfileTests(unittest.TestCase):
         marker.unlink()
         marker.mkdir()
         self.assertNotEqual(self.child("from aggregate_search import config").returncode, 0)
+
+    def test_marked_source_cannot_launch_normal_wheel(self):
+        result = self.child("from aggregate_search.cli import main;main()", "managed", "run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("开发副本", result.stderr)
+        self.assertEqual(result.stdout, "")
