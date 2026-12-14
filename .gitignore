@@ -1,5 +1,6 @@
 # 密钥与本机状态：正式位置是 ~/.aggregate-search/，这里只是防止旧位置的文件被误提交
 .aggregate-search/
+.aggregate-search-dev
 .env*
 *.env
 keys.json*

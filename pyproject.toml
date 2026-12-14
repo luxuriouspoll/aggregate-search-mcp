@@ -18,6 +18,7 @@ classifiers = [
 dependencies = [
     "mcp>=1.2.0,<2",  # 2.x 把 FastMCP 改名为 MCPServer，v1 API 最稳定、文档最全
     "httpx[socks]>=0.28",  # 支持系统代理和 SEARCH_PROXY 中的 socks5 / socks5h
+    "psutil>=5.9",  # 跨平台核验进程创建时间、识别启动器与宿主
 ]
 
 [project.optional-dependencies]

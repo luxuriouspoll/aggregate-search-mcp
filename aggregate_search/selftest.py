@@ -200,7 +200,8 @@ def _sandbox_env(home: Path, **settings: str) -> dict[str, str]:
     from .cli import _PASSTHROUGH_ENV
 
     env = {name: os.environ[name] for name in _PASSTHROUGH_ENV if name in os.environ and name != "PYTHONPATH"}
-    return {**env, "AGGREGATE_SEARCH_HOME": str(home), "USE_SYSTEM_PROXY": "false", **settings}
+    return {**env, "AGGREGATE_SEARCH_PROFILE": "isolated", "AGGREGATE_SEARCH_HOME": str(home),
+            "USE_SYSTEM_PROXY": "false", **settings}
 
 
 def _child_command(target, *args: str) -> list[str]:

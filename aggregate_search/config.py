@@ -1,6 +1,6 @@
 r"""集中读取配置。
 
-配置放在全局配置目录里，和代码装在哪个目录无关：
+普通安装默认使用全局配置。带 .aggregate-search-dev 标记的开发源码使用独立配置及匿名硬锁。
 
     默认  ~/.aggregate-search/      Windows 即 C:\Users\<用户名>\.aggregate-search\
     覆盖  环境变量 AGGREGATE_SEARCH_HOME（填绝对路径）
@@ -35,9 +35,24 @@ from types import MappingProxyType
 from urllib.parse import unquote
 
 
-# 在读任何文件之前截取客户端环境；.env 不写回 os.environ。
-_CLIENT_ENV = dict(os.environ)
+# 开发标记只放在选定的源码树中，不随安装包分发。离线测试用显式独立的临时目录。
+_ROOT = Path(__file__).resolve().parents[1]
+_ISOLATED = os.environ.get("AGGREGATE_SEARCH_PROFILE") == "isolated"
+_MARKER = _ROOT / ".aggregate-search-dev"
+try:
+    _MARKER.lstat()
+except FileNotFoundError:
+    DEVELOPMENT = False
+else:
+    if _MARKER.is_symlink() or not _MARKER.is_file():
+        raise RuntimeError("开发标记无效，拒绝回退到用户配置")
+    DEVELOPMENT = not _ISOLATED
+_CLIENT_ENV = {} if DEVELOPMENT else dict(os.environ)
 _HOME_OVERRIDE: str = _CLIENT_ENV.get("AGGREGATE_SEARCH_HOME", "").strip().strip("\"'")
+if DEVELOPMENT:
+    _HOME_OVERRIDE = str(_ROOT / ".aggregate-search")
+    _CLIENT_ENV.update(SEARCH_NO_ACCOUNT_KEYS="true", USAGE_LOG_FILE="usage.jsonl",
+                       KEY_STATE_FILE="key-state.json", USAGE_COUNTER_FILE="usage-counters.json")
 
 
 def prepare_proxy_env() -> None:
@@ -60,6 +75,18 @@ def prepare_proxy_env() -> None:
 
 
 def _resolve_home() -> Path:
+    if _ISOLATED:
+        # 测试启动器将 cwd 和配置目录同时设置到同一个临时目录，路径按字面值使用。
+        sandbox = Path(_HOME_OVERRIDE)
+        if (not sandbox.is_absolute() or sandbox.resolve() != Path.cwd().resolve()
+                or sandbox.resolve() == (Path.home() / ".aggregate-search").resolve()):
+            raise RuntimeError("独立测试环境需要以 AGGREGATE_SEARCH_HOME 绝对路径为工作目录")
+        return sandbox.resolve()
+    if DEVELOPMENT:
+        home = _ROOT / ".aggregate-search"
+        if home.resolve() != home or home == (Path.home() / ".aggregate-search").resolve():
+            raise RuntimeError("开发配置目录不能与用户配置共用或指向其它位置")
+        return home
     if _HOME_OVERRIDE:
         return Path(os.path.expandvars(_HOME_OVERRIDE)).expanduser().resolve()
     return Path.home() / ".aggregate-search"
@@ -103,8 +130,25 @@ def file_exists(path: Path) -> bool:
         return False
 
 
+def _check_dev_paths() -> None:
+    if not DEVELOPMENT:
+        return
+    if CONFIG_DIR.resolve() != CONFIG_DIR:
+        raise RuntimeError("开发目录不能指向其它位置")
+    for name in (".env", "keys.json", "state.db", "state.db-wal", "state.db-shm",
+                 "state.db-journal", "usage.jsonl", "key-state.json", "usage-counters.json"):
+        path = CONFIG_DIR / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_nlink != 1 or path.is_symlink() or path.resolve() != path or not path.is_file():
+            raise RuntimeError("开发环境的配置和状态必须使用独立的普通文件")
+
+
 def ensure_home() -> None:
     """建好配置目录。里面有密钥和搜索记录，类 Unix 系统上只给自己访问。"""
+    _check_dev_paths()
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
@@ -139,6 +183,7 @@ def _active(path: Path) -> tuple[Path, bool]:
 
 
 def active_files() -> tuple[tuple[Path, bool], tuple[Path, bool]]:
+    _check_dev_paths()
     return _active(ENV_FILE), _active(KEYS_FILE)
 
 
@@ -365,6 +410,8 @@ def _dedupe(keys: list[str]) -> list[str]:
 
 
 def _keys_for(name: str, dotenv: Mapping[str, str], json_keys: Mapping[str, list[str]]) -> tuple[str, ...]:
+    if DEVELOPMENT:
+        return ()
     # 同一家厂商的不同别名也按来源分层，不能把文件里的旧 key 混进客户端的池。
     for env in (_CLIENT_ENV, dotenv):
         keys = _dedupe([key for alias in _KEY_ENV_NAMES[name] for key in _split(env.get(alias, ""))])
@@ -714,7 +761,8 @@ def get_settings() -> RuntimeSettings:
 
 def force_anonymous() -> bool:
     """服务端硬锁。已在途的请求可以结束，但不能在硬锁开启后重试账号 key。"""
-    return _ENV_SIGNATURE is None or _SETTINGS.SEARCH_NO_ACCOUNT_KEYS or get_settings().SEARCH_NO_ACCOUNT_KEYS
+    return (DEVELOPMENT or _ENV_SIGNATURE is None or _SETTINGS.SEARCH_NO_ACCOUNT_KEYS
+            or get_settings().SEARCH_NO_ACCOUNT_KEYS)
 
 
 def redaction_secrets() -> tuple[str, ...]:
@@ -790,7 +838,7 @@ _ENV_SIGNATURE, _DOTENV = _read_source(_env_file, _load_dotenv, None, {})
 _KEYS_SIGNATURE, _JSON_KEYS = _read_source(_keys_file, _load_keys_json, None, {})
 _initial_env = _effective_env(_DOTENV)
 # 目录和入站 HTTP 鉴权属于启动配置，不能在活跃的监听器上偷偷替换。
-MCP_HTTP_TOKEN = _env_text("MCP_HTTP_TOKEN", env=_initial_env)
+MCP_HTTP_TOKEN = "" if DEVELOPMENT else _env_text("MCP_HTTP_TOKEN", env=_initial_env)
 USAGE_LOG_FILE = _state_path(_initial_env, "USAGE_LOG_FILE", "usage.jsonl")
 KEY_STATE_FILE = _state_path(_initial_env, "KEY_STATE_FILE", "key-state.json")   # 仅用于旧版迁移
 USAGE_COUNTER_FILE = _state_path(_initial_env, "USAGE_COUNTER_FILE", "usage-counters.json")

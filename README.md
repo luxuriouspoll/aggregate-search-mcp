@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **v0.6.0** 新增 `web_fetch_batch`、TinyFish、Linkup、Exa Lite 和站点排除，支持慢源暂停和完整响应预算。升级后用 `aggregate-search --version` 确认版本，再重连 MCP。详见[变更记录](CHANGELOG.md)。
+> **当前开发版 0.6.1，尚未发布。** 新增代码变更提醒、`aggregate-search instances` 和[开发环境隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.0。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -24,7 +24,7 @@
 | **按需补搜省额度** | 自动补搜默认目标为 3 家。TinyFish 补查后证据达到要求就提前停止 |
 | **多 Key 轮换与配额** | SQLite WAL 跨进程预占本地额度。按 Key 限制每日或每月调用，支持服务端禁止发送账号 Key |
 | **证据与正文** | 合并链接、折叠转载、优先展示匹配摘要。用 `start_index` 续读或用 `focus` 定位，批量最多 8 页 |
-| **运行环境** | Python 3.10+，依赖 `mcp` 和 `httpx[socks]`，可选 `tiktoken`。支持本机 `stdio` 与 [Streamable HTTP](#可选-http-传输) |
+| **运行环境** | Python 3.10+，依赖 `mcp` 和 `httpx[socks]`。0.6.1 新增 `psutil` 核验进程身份。可选 `tiktoken`。支持本机 `stdio` 与 [Streamable HTTP](#可选-http-传输) |
 
 > **升级已有安装**时可以沿用原 MCP 注册项和配置目录。参见 [使用指南 · 安装与就地升级](docs/usage-guide.md#1-安装与就地升级)。
 >
@@ -98,7 +98,7 @@ uv tool update-shell
 aggregate-search --version          # 显示 aggregate-search 0.6.0
 ```
 
-如已下载源码，可在含有 `pyproject.toml` 的项目根目录运行 `uv tool install .`。开发时使用 `uv tool install --editable .` 可让新进程直接加载当前目录的代码。
+如果还需要本地开发，请使用独立的项目虚拟环境，避免将全局工具链接到正在编辑的目录。按[开发与生产隔离指南](docs/development.md)初始化开发副本。
 
 ### 第 2 步：生成配置文件
 
@@ -423,6 +423,8 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 ### `web_status` — 看状态
 
+从 0.6.1 起，状态顶部列出实际运行版本、磁盘版本、安装元数据、进程 PID、启动时间和传输方式。即使版本号未改，源码内容变化也会提示重连。详细说明见[实例检查](docs/development.md#实例检查)。
+
 ```jsonl
 {}
 {"usage_days": 7}
@@ -479,6 +481,7 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 | `aggregate-search init` | 生成配置目录和 `.env` 模板（已有的不覆盖） |
 | `aggregate-search init --from 路径` | 从已有的 `.env` 导入 |
 | `aggregate-search path` | 显示配置目录 |
+| `aggregate-search instances [--json] [--registered-only]` | 0.6.1 新增。核验当前配置目录登记的实例，并尽力识别本机未登记的旧启动器。不会重启或终止进程 |
 | `aggregate-search status` | 显示这个新进程读取的配置、Key、用量和抓取顺序；确认常驻服务当前限额请用 `web_status` |
 | `aggregate-search reset-cooldown <厂商> [--apply]` | 默认只预览；加 `--apply` 才清除该厂商有效的账号 Key 冷却，包括已移出配置的旧指纹。不会清除日/月用量或匿名限流 |
 | `aggregate-search search 关键词` | 支持 `--mode`、`--region`、`--providers`、`--max`、`--total`、`--time-range`、`--domains`、`--exclude-domains`、`--exa-search-type lite` 或 `--exa-search-type auto` |
@@ -758,6 +761,8 @@ aggregate_search/
   quality.py        本地判断：覆盖度、多渠道命中同页、官方来源
   routing.py        国内 / 国际 / 混合识别与补搜排序
   health.py         搜索和抓取分别累计网络故障，暂停与恢复探测
+  runtime_info.py   比较进程启动快照、磁盘源码和安装元数据
+  instances.py      登记服务生命周期，核对进程身份并清理失效记录
   budget.py         完整响应的 UTF-8 字节和可选 token 预算
   reading.py        长文分段/聚焦阅读与 GitHub 仓库 README 直取
   excerpts.py       共享摘录预算三段式分配与差异片段合并
@@ -769,6 +774,7 @@ aggregate_search/
   templates/        .env 与 keys.json 模板
 README_EN.md        英文说明（安装、客户端接入、配置速查与离线评测概述）
 docs/usage-guide.md 安装、升级与首次实搜手把手指南
+docs/development.md 隔离开发及检查常驻实例
 evals/              34 题离线快照评测集、基线与结果报告
 tests/              专项回归测试，使用模拟响应和隔离配置
 scripts/            发行包（sdist / wheel）校验与离线评测脚本
@@ -778,12 +784,16 @@ mcp_handshake_demo.py   手动演示一次完整的 MCP 对话
 
 ### 从源码开发
 
+在**独立的开发副本**中执行以下命令。生产目录应继续使用经过验证的版本。开发标记只对本地源码和指向它的可编辑安装生效，详情见[开发与生产隔离指南](docs/development.md)。
+
 ```bash
-git clone https://github.com/luxuriouspoll/aggregate-search-mcp.git
-cd aggregate-search-mcp
+python scripts/init_dev.py
 python -m venv .venv
-.venv/bin/python -m pip install -e .          # Windows: .venv\Scripts\python.exe
-.venv/bin/python -m aggregate_search selftest
+uv pip install --python .venv -e .
+# macOS / Linux
+.venv/bin/aggregate-search instances
+# Windows PowerShell
+.\.venv\Scripts\aggregate-search.exe instances
 ```
 
 ### 关于自测
@@ -838,7 +848,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 v0.6.0 的新增功能、升级说明和历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.1 开发版、升级说明和历史版本。
 
 ## 许可
 

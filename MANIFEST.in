@@ -1,8 +1,9 @@
-include README_EN.md CHANGELOG.md docs/usage-guide.md
+include README_EN.md CHANGELOG.md docs/usage-guide.md docs/development.md scripts/init_dev.py
 prune evals
 prune tests
 recursive-include aggregate_search/templates *.example *.example.json
 prune .venv
 prune .git
 prune .aggregate-search
+exclude .aggregate-search-dev
 global-exclude .env* *.env keys.json* *.db *.db-* *.db.* *.sqlite *.sqlite-* *.sqlite3 *.sqlite3-* usage.jsonl* *.log *.log.* key-state.json* .key-state.json* usage-counters.json* *.migrated* *.tmp *.pyc

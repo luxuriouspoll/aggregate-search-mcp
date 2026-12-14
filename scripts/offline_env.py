@@ -14,6 +14,7 @@ def offline_env():
     with (
         tempfile.TemporaryDirectory() as home,
         patch.dict(os.environ, env, clear=True, AGGREGATE_SEARCH_HOME=home,
+                   AGGREGATE_SEARCH_PROFILE="isolated",
                    SEARCH_NO_ACCOUNT_KEYS="true", USAGE_LOG="false"),
     ):
         os.chdir(home)

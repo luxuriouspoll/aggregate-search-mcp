@@ -11,13 +11,17 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
+**0.6.1 is an unreleased development build.** It adds runtime and on-disk version diagnostics, local process discovery and isolated development profiles. The Git installation below uses the published v0.6.0 tag. The default transport is still stdio.
+
 Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.0** from its Git tag.
 
 ```sh
 uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'
 ```
 
-For a local checkout, run `uv tool install .` in the directory containing `pyproject.toml`. For an editable install, use `uv tool install --editable .`. The two direct runtime dependencies are `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
+For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. The development build adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
+
+In 0.6.1, use `aggregate-search instances --json` to check registered services and unregistered launcher candidates. Add `--registered-only` to inspect just the current configuration directory. Unregistered clients have unknown versions. For each running client, `web_status` compares a startup fingerprint with the current Python source. A mismatch calls for a reconnect. No processes are restarted automatically.
 
 Version 0.6.0 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.0` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 

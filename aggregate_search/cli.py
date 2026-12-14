@@ -4,6 +4,7 @@
     aggregate-search init           生成全局配置目录和 .env 模板
     aggregate-search path           显示配置目录位置
     aggregate-search status         查看各家 key、冷却与用量
+    aggregate-search instances      检查运行中的 MCP 实例和代码版本（--json / --registered-only）
     aggregate-search reset-cooldown 厂商 [--apply]  预览或清除该厂商的本地账号冷却
     aggregate-search search 关键词   直接搜一次（--mode / --region / --providers / --time-range / --domains / --exclude-domains / --exa-search-type）
     aggregate-search fetch URL      抓取网页正文
@@ -56,6 +57,10 @@ def cmd_init(source: str | None) -> int:
     """建好配置目录；没有 .env 就生成一份（有旧文件则原样迁过来）。已有的不动。"""
     from . import config
 
+    if source and config.DEVELOPMENT:
+        print("开发隔离模式不导入其它环境的配置。请直接运行 init。", file=sys.stderr)
+        return 2
+
     home = config.CONFIG_DIR
     config.ensure_home()
     env_file = config.ENV_FILE
@@ -91,6 +96,9 @@ def cmd_init(source: str | None) -> int:
 
     print()
     print("接下来：")
+    if config.DEVELOPMENT:
+        print("  开发隔离模式已启用。仅允许匿名通道，请勿填入真实凭据。")
+        return 0
     print(f"  1. 用记事本等编辑器打开 {env_file}，把要用的厂商那一行去掉开头的 # 并填入 key")
     print("     （不填 key 也能用 Keenable / Parallel / AnySearch 匿名搜索）")
     print("  2. 运行 aggregate-search status 确认哪些厂商已启用")
@@ -273,6 +281,7 @@ def cmd_selftest(child: bool) -> int:
         env = {name: os.environ[name] for name in _PASSTHROUGH_ENV if name in os.environ}
         env.update(SANDBOX_ENV)
         env["AGGREGATE_SEARCH_HOME"] = sandbox
+        env["AGGREGATE_SEARCH_PROFILE"] = "isolated"
         env["PYTHONIOENCODING"] = "utf-8"
         # 固定 cwd 和导入根，避免 SDK 读取当前目录的 .env 或从客户端 PYTHONPATH 载入模块。
         package_parent = str(Path(__file__).resolve().parent.parent)
@@ -315,6 +324,10 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="查看各家 key、冷却、用量和抓取顺序")
     p.add_argument("--usage", dest="days", type=int, default=0, metavar="天数", help="附带近 N 天使用记录")
+
+    p = sub.add_parser("instances", help="检查本机 MCP 实例，核对版本并清理已退出进程的登记记录")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.add_argument("--registered-only", action="store_true", help="限当前配置目录登记的服务")
 
     p = sub.add_parser("reset-cooldown", help="预览指定厂商的账号 key 冷却（--apply 才清除）", allow_abbrev=False)
     p.add_argument("provider", metavar="厂商", help="一个支持账号 key 的厂商名，例如 tavily；不接受明文 key")
@@ -383,6 +396,9 @@ def main(argv: list[str] | None = None) -> None:
         code = cmd_path()
     elif command == "status":
         code = cmd_status(args.days)
+    elif command == "instances":
+        from .instances import print_instances
+        code = print_instances(as_json=args.json, registered_only=args.registered_only)
     elif command == "reset-cooldown":
         code = cmd_reset_cooldown(args.provider, apply=args.apply)
     elif command == "usage":

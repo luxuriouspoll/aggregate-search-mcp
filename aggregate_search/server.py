@@ -29,7 +29,7 @@ from urllib.parse import quote, urlsplit
 from anyio import fail_after
 from mcp.server.fastmcp import FastMCP
 
-from . import __version__, config, health, usage
+from . import __version__, config, health, runtime_info, usage
 from .budget import ResponseBudget
 from .config import (
     CONFIG_DIR,
@@ -1470,9 +1470,12 @@ def _limits_text() -> str:
     return "；".join(parts) or "未设置"
 
 
-def status_text(usage_days: int | None = 0) -> str:
+def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
     settings = config.get_settings()
-    lines = [f"## 聚合搜索状态（v{__version__}）", ""]
+    summary, details = runtime or runtime_info.describe()
+    lines = [f"## 聚合搜索状态（v{__version__}）", redact(summary), *map(redact, details), ""]
+    if config.DEVELOPMENT:
+        lines.extend(["**开发隔离模式**：使用本项目的独立目录，禁止发送账号 Key。", ""])
     if WARNINGS:
         lines.append("### 配置里有问题（已自动跳过，建议修正）")
         lines.extend(f"- {redact(message)}" for message in WARNINGS)
@@ -1618,23 +1621,24 @@ def status_text(usage_days: int | None = 0) -> str:
 @mcp.tool()
 @config.with_runtime_settings
 async def web_status(usage_days: int | None = None) -> str:
-    """查看各搜索厂商的配置与 key 状态（数量、可用数、冷却、今日用量）、抓取顺序和配置文件位置。
+    """查看本进程版本与代码变更提醒、各厂商配置、key 数量和用量、抓取顺序及配置文件位置。
 
     用来排查「为什么某家没出结果」：key 是否配了、是否在冷却中、是否到了本地用量上限。
 
     Args:
         usage_days: 大于 0 时附带近 N 天的使用记录汇总（各家调用次数、成功率、耗时、动用 key 的比例）
     """
-    text = status_text(usage_days)
+    runtime = runtime_info.describe()
+    text = status_text(usage_days, runtime=runtime)
     settings = config.get_settings()
     budget = ResponseBudget(settings.SEARCH_RESPONSE_MAX_BYTES, settings.SEARCH_RESPONSE_MAX_TOKENS)
     if budget.fits(text):
         return text
     # 保留账号策略，按整行精简。CLI status 仍可查看完整诊断。
     policy = "已启用" if config.force_anonymous() else "未启用"
-    short = (f"## 聚合搜索状态（v{__version__}）\nSEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。"
-             "\n已按响应预算精简，完整信息可运行 aggregate-search status。")
-    for line in text.splitlines()[1:]:
+    short = (f"## 聚合搜索状态（v{__version__}）\n{redact(runtime[0])}\n"
+             f"SEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。\n已按预算精简。")
+    for line in text.splitlines()[2:]:
         if not budget.fits(short + "\n" + line):
             break
         short += "\n" + line
@@ -1747,6 +1751,13 @@ def _http_app(host: str):
 
 
 def main(transport: str = "stdio", host: str | None = None, port: int | None = None) -> None:
+    from .instances import registered
+
+    with registered(transport):
+        _serve(transport, host, port)
+
+
+def _serve(transport: str, host: str | None, port: int | None) -> None:
     config.prepare_proxy_env()
     # Windows 管道默认 GBK，统一为 UTF-8 避免日志乱码（协议通道 stdout 用的是 buffer，不受影响）
     if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
