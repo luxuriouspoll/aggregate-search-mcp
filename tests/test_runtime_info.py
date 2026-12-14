@@ -13,7 +13,7 @@ with offline_env():
 
 class RuntimeVersionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(prefix="runtime snapshot ")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.module = self.root / "providers" / "example.py"
@@ -29,6 +29,19 @@ class RuntimeVersionTests(unittest.IsolatedAsyncioTestCase):
         os.utime(self.module, ns=(old.st_atime_ns, old.st_mtime_ns))
         self.assertEqual(runtime.changed_modules(self.baseline, runtime.snapshot(self.root)),
                          ["providers/example.py"])
+
+    def test_alias_for_the_same_root_does_not_hide_code(self):
+        # Windows temporary directories may be returned with a short (8.3) parent name.
+        alias = self.module.parent / ".."
+        self.assertTrue(alias.samefile(self.root))
+        self.assertEqual(runtime.snapshot(alias).version, __version__)
+        self.assertEqual(runtime.snapshot(alias), self.baseline)
+        if os.name == "nt":
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, len(buffer))
+            if 0 < size < len(buffer):
+                self.assertEqual(runtime.snapshot(Path(buffer.value)), self.baseline)
 
     def test_only_runtime_code_affects_fingerprint(self):
         self.module.touch()

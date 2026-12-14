@@ -48,6 +48,11 @@ def snapshot(root: Path) -> Snapshot:
     files = {}
     version = None
     try:
+        # Expand Windows 8.3 aliases and relative components once. Otherwise every
+        # resolved child appears to escape a directory spelled with its short name.
+        if root.is_symlink():
+            return Snapshot(None, {}, None)
+        root = root.resolve(strict=True)
         for directory, children, names in os.walk(root, onerror=_unreadable, followlinks=False):
             children[:] = [p for p in children if p.isidentifier() and p != "__pycache__"]
             for name in names:
