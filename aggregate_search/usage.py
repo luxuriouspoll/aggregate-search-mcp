@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 
 from . import config, store
@@ -95,11 +98,77 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+_BATCH = ContextVar("batch_info", default=None)
+_CLIENTS = ("antigravity", "codex", "claude", "cursor", "zcode", "deepseek", "cline", "vscode")
+
+
+def _client():
+    from . import runtime_info
+    if runtime_info.TRANSPORT == "cli":
+        return "cli"
+    try:
+        from .server import mcp
+        name = mcp.get_context().request_context.session.client_params.clientInfo.name.lower()
+    except (LookupError, RuntimeError, ValueError, AttributeError, TypeError):
+        name = ""
+    # Never record raw client names, executable paths, or host-supplied identifiers.
+    return next((c for c in _CLIENTS if c in name), "other")
+
+
+@contextmanager
+def batch_item(identifier, queue_ms):
+    item = {"batch_id": identifier, "queue_ms": queue_ms}
+    token = _BATCH.set(item)
+    try:
+        yield item
+    finally:
+        _BATCH.reset(token)
+
+
+def _reason(call):
+    text = str(call.get("err", "")).lower()
+    for category, patterns in (
+        ("paused", ("暂停", "探测中")), ("rate_limit", ("429", "限流", "rate limit")),
+        ("timeout", ("timeout", "超时", "时限")), ("network", ("网络", "connecterror")),
+        ("quota", ("预算", "上限", "额度")), ("denied", ("401", "403")),
+        ("not_found", ("404",)), ("empty", ("为空",)),
+    ):
+        if any(p in text for p in patterns):
+            return category
+    return "upstream" if call.get("sent", True) else "skipped"
+
+
+def _event(event, details):
+    event = dict(event, client=_client())
+    if (item := _BATCH.get()) is not None:
+        event.update(batch_id=item["batch_id"], queue_ms=item["queue_ms"])
+        item["logged"] = True
+    if not details:
+        event.pop("query", None)
+        event.pop("url", None)
+    for field in ("calls", "attempts"):
+        if field not in event:
+            continue
+        rows = []
+        for entry in event[field]:
+            row = dict(entry)
+            if not row.get("ok") and not row.get("early") and not row.get("cached"):
+                row["reason"] = _reason(row)
+            if not details:
+                row.pop("err", None)
+                row.pop("k", None)
+            rows.append(row)
+        event[field] = rows
+    return event
+
+
 def log_event(event: dict) -> None:
     """追加一行使用记录。写失败不影响搜索。"""
     settings = config.get_settings()
-    if not settings.USAGE_LOG:
+    live = config.get_live_settings()
+    if not settings.USAGE_LOG or (live.revision > settings.revision and not live.USAGE_LOG):
         return
+    event = _event(event, settings.USAGE_LOG_DETAILS and live.USAGE_LOG_DETAILS)
     line = json.dumps({"ts": now_iso(), **event}, ensure_ascii=False)
     with _LOCK:
         try:
@@ -166,7 +235,8 @@ def summarize(days: int = 7, recent: int = 10) -> str:
         auto_escalated = sum(1 for e in searches if e.get("mode") == "auto" and e.get("escalated"))
         asked_escalated = sum(1 for e in searches if e.get("mode") == "escalate" and e.get("escalated"))
         keyed = sum(1 for e in searches if any(_used_key(c) for c in e["calls"]))
-        passed = sum(1 for e in searches if e.get("gate") == "pass")
+        rated = [e for e in searches if e.get("gate") in ("pass", "fail")]
+        passed = sum(1 for e in rated if e.get("gate") == "pass")
         avg_ms = sum(e.get("elapsed_ms", 0) for e in searches) / len(searches)
         modes: dict[str, int] = {}
         for event in searches:
@@ -177,7 +247,7 @@ def summarize(days: int = 7, recent: int = 10) -> str:
             + "，".join(f"{mode} {count}" for mode, count in sorted(modes.items())),
             f"- 动用过账号 key 的搜索: {keyed} 次（{keyed * 100 // len(searches)}%）；"
             f"其中 auto 自动补搜 {auto_escalated} 次，escalate 主动补搜 {asked_escalated} 次",
-            f"- 本地门禁通过: {passed} 次（{passed * 100 // len(searches)}%）；"
+            f"- 本地门禁通过: {passed} 次（{passed * 100 // max(1, len(rated))}%）；"
             f"平均耗时 {avg_ms / 1000:.1f} 秒",
             "",
             "| 厂商 | 调用 | 匿名 | 带 key | 有结果 | 空结果 | 失败 | 平均耗时 | 平均条数 |",
@@ -186,7 +256,7 @@ def summarize(days: int = 7, recent: int = 10) -> str:
         stats: dict[str, dict] = {}
         for event in searches:
             for call in event.get("calls", []):
-                if call.get("sent") is False:
+                if call.get("sent") is False or call.get("early"):
                     continue  # 没发出请求（key 冷却 / 到量），不计入调用次数
                 row = stats.setdefault(call.get("p", "?"), {
                     "n": 0, "anon": 0, "key": 0, "hit": 0, "empty": 0, "fail": 0, "ms": 0, "items": 0,
@@ -221,7 +291,7 @@ def summarize(days: int = 7, recent: int = 10) -> str:
             "",
         ]
 
-    if searches and recent > 0:
+    if searches and recent > 0 and config.get_settings().USAGE_LOG_DETAILS:
         from .providers.base import redact
 
         lines.append(f"### 最近 {min(recent, len(searches))} 次搜索")
@@ -243,6 +313,93 @@ def _metric(value) -> int | float | None:
     return value if type(value) in (int, float) and 0 <= value < (1 << 63) else None
 
 
+def report(days=7):
+    """Aggregate only. Never return historical previews, raw error messages or addresses."""
+    from .providers import REGISTRY
+    clients, providers = defaultdict(Counter), defaultdict(Counter)
+    failures, batches, totals = Counter(), Counter(), Counter()
+    for event in read_events(days):
+        client = event.get("client")
+        client = client if client in (*_CLIENTS, "cli", "other") else "unknown"
+        row = clients[client]
+        tool = event.get("tool")
+        if tool == "web_fetch_batch":
+            batches["total"] += 1
+            row["batches"] += 1
+            for key in ("requested", "unique", "failed", "elapsed_ms", "reserved"):
+                batches[key] += _metric(event.get(key)) or 0
+            batches["peak"] = max(batches["peak"], _metric(event.get("peak")) or 0)
+            continue
+        if tool not in ("web_search", "web_fetch"):
+            continue
+        kind = "searches" if tool == "web_search" else "pages"
+        row[kind] += 1
+        totals[kind] += 1
+        if event.get("cache_hit"):
+            row["cache_hits"] += 1
+            totals["cache_hits"] += 1
+        if event.get("merged"):
+            row["merged"] += 1
+            totals["merged"] += 1
+        if tool == "web_search" and event.get("delivered") == 0:
+            row["empty_searches"] += 1
+            totals["empty_searches"] += 1
+        if event.get("batch_id"):
+            batches["queue_ms"] += _metric(event.get("queue_ms")) or 0
+        if tool == "web_fetch" and not event.get("backend"):
+            row["failed_pages"] += 1
+            totals["failed_pages"] += 1
+            if not event.get("attempts"):
+                reason = event.get("failure")
+                failures[reason if reason in ("deadline", "rejected", "internal") else "no_attempt"] += 1
+        calls = event.get("calls", event.get("attempts", []))
+        for call in calls if isinstance(calls, list) else []:
+            if not isinstance(call, dict):
+                continue
+            if call.get("cached"):
+                continue
+            name = call.get("p")
+            if not isinstance(name, str) or name not in REGISTRY and name != "github":
+                name = "other"
+            stats = providers[name]
+            if call.get("early"):
+                stats["early"] += 1
+                continue
+            if not call.get("ok"):
+                reason = call.get("reason") or _reason(call)
+                if reason not in ("paused", "rate_limit", "timeout", "network", "quota",
+                                  "denied", "not_found", "empty", "skipped"):
+                    reason = "upstream"
+                failures[reason] += 1
+                stats[reason] += 1
+            if call.get("sent") is False:
+                stats["not_sent"] += 1
+                continue
+            keys = (_metric(call.get("keys", 1)) or 0) if call.get("auth") == "key" else 0
+            stats["attempts"] += 1
+            stats["ok" if call.get("ok") else "failed"] += 1
+            stats["keys"] += keys
+            stats["ms"] += _metric(call.get("ms")) or 0
+            row["keys"] += keys
+            totals["keys"] += keys
+    return {"days": max(days, 1), "totals": dict(totals), "clients": dict(clients),
+            "providers": dict(providers), "batches": dict(batches), "failures": dict(failures)}
+
+
+def format_report(data, sections):
+    lines = [f"近 {data['days']} 天 · 抓取按网址计数，失败分类包含已回退和跳过的尝试"]
+    labels = {"clients": "客户端", "providers": "厂商", "failures": "失败与跳过", "batches": "批次"}
+    for key in sections:
+        lines.append(f"\n[{labels[key]}]")
+        for name, values in sorted(data[key].items()):
+            if isinstance(values, dict):
+                values = "  ".join(f"{k}={v}" for k, v in values.items())
+            lines.append(f"{name}  {values}")
+        if not data[key]:
+            lines.append("暂无记录")
+    return "\n".join(lines)
+
+
 def provider_stats(days: int = 7) -> dict[str, dict]:
     """只汇总已发送的搜索。真正空结果既不奖励也不惩罚，`filtered` 不改写原始 `n`。
 
@@ -258,7 +415,7 @@ def provider_stats(days: int = 7) -> dict[str, dict]:
         if not isinstance(calls, list):
             continue
         for call in calls:
-            if not isinstance(call, dict) or call.get("sent") is False:
+            if not isinstance(call, dict) or call.get("sent") is False or call.get("early"):
                 continue
             name = str(call.get("p") or "")
             if not name:

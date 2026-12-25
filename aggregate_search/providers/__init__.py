@@ -200,6 +200,22 @@ class _BatchQuota:
 
 
 _BATCH_QUOTA: ContextVar[_BatchQuota | None] = ContextVar("aggregate_fetch_batch_quota", default=None)
+_FETCH_RECORD = ContextVar("fetch_account_attempts", default=None)
+
+
+@contextmanager
+def count_fetch_keys(name, *, deadline=None):
+    record = CallRecord(provider=name)
+    token = _FETCH_RECORD.set(record)
+    parent = _DEADLINE.get()
+    if parent is not None:
+        deadline = parent if deadline is None else min(deadline, parent)
+    timer = _DEADLINE.set(deadline)
+    try:
+        yield record
+    finally:
+        _DEADLINE.reset(timer)
+        _FETCH_RECORD.reset(token)
 
 
 @contextmanager
@@ -261,7 +277,7 @@ async def _bound_response(response: httpx.Response) -> None:
     # httpx response hooks run before eager buffering. Bound decoded bytes as well.
     parts = []
     size = 0
-    limit = 2_000_000 if response.request.url.host == "raw.githubusercontent.com" else 8_000_000
+    limit = 2_000_000 if response.request.url.host in ("raw.githubusercontent.com", "api.github.com") else 8_000_000
     async for chunk in response.aiter_bytes():
         size += len(chunk)
         if size > limit:
@@ -385,6 +401,9 @@ class CallRecord:
     ms: int = 0
     error: str = ""
     fallback: bool = False  # 本想匿名调用，匿名通道被限流后才改用 key
+    early: bool = False
+    cached: bool = False
+    limited: bool = False
     results: list[SearchResult] = field(default_factory=list, repr=False)
     timed_out: bool = False  # 仅在总时限到期后由 run_search 标记，区别于用户取消
     upstream_unavailable: bool = False  # 包括单个厂商的 HTTP 408 / 5xx，不表示整个网络中断
@@ -421,6 +440,10 @@ class CallRecord:
             entry["sent"] = False
         if self.fallback:
             entry["fallback"] = True
+        if self.early:
+            entry["early"] = True
+        if self.cached:
+            entry["cached"] = True
         if self.error:
             entry["err"] = scrub_urls(self.error)[:160]
         return entry
@@ -475,6 +498,9 @@ async def _with_keys(name: str, call, record: CallRecord | None = None, *, pool:
         revoked = (() if current.revision == live.revision else set(pool.keys) - set(live.API_KEYS.get(name, ())))
         # 同一事件循环内，从检查到预占完成没有 await；跨页并发和失败换 key 均受限。
         quota = _BATCH_QUOTA.get()
+        if quota is not None and live.revision > current.revision:
+            # A reload may tighten a running batch. Never give it additional reservations.
+            quota.limit = min(quota.limit, live.FETCH_BATCH_KEYED_LIMIT)
         if quota is not None and quota.reserved >= quota.limit:
             if last_error is not None:
                 raise ProviderError(
@@ -619,6 +645,7 @@ async def search_one(
             async with health.protect(name, "search", record), client_for(name) as client:
                 if record.auth == "anon":
                     cooling = anon_cooling(name)
+                    record.limited = bool(cooling)
                     if cooling and not (can_fall_back and pool.usable()):
                         raise ProviderError(
                             f"匿名通道刚被限流，约 {cooling} 秒后再试", status=429, sent=False
@@ -634,6 +661,7 @@ async def search_one(
                             record.results = await search_fn(client, "", effective_query, max_results)
                         except ProviderError as exc:
                             _note_anon_failure(name, exc)
+                            record.limited = exc.retryable_with_other_key and not health.is_network_failure(exc)
                             if not (can_fall_back and exc.retryable_with_other_key and pool.usable()):
                                 raise
                             record.auth, record.fallback = "key", True
@@ -667,6 +695,7 @@ async def run_search(
     domains=None,
     as_of: datetime | None = None,
     exclude_domains=None,
+    ready=None,
 ):
     """并发查询多家，返回 (结果, 错误, 调用记录)。
 
@@ -708,8 +737,24 @@ async def run_search(
         ))
         for name, record in zip(names, records)
     ]
+    early = False
     try:
-        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        pending = set(tasks)
+        if ready is None or deadline is None:
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+        else:
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                _, pending = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                hits = {r.provider: r.results for r, t in zip(records, tasks)
+                        if t.done() and r.ok and r.results}
+                if pending and len(hits) >= 2 and ready(hits):
+                    grace = config.get_settings().EARLY_RETURN_MS / 1000
+                    _, pending = await asyncio.wait(pending, timeout=min(grace, max(0, deadline - time.monotonic())))
+                    early = time.monotonic() < deadline
+                    break
     except BaseException:
         for task in tasks:  # 整次搜索被取消时，别把子任务留在后台继续花额度
             task.cancel()
@@ -717,14 +762,15 @@ async def run_search(
         raise
     for record, task in zip(records, tasks):
         if task in pending:
-            record.timed_out = True
+            record.timed_out = not early
+            record.early = early
             task.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     for record, task in zip(records, tasks):
         if task in pending or task.cancelled():
             record.ok = False
-            record.error = f"{NETWORK_ERROR}: 等待超过总时限，已放弃"
+            record.error = "已有足够证据，提前结束" if record.early else f"{NETWORK_ERROR}: 等待超过总时限，已放弃"
             record.ms = int((time.monotonic() - started) * 1000)
         elif task.exception() is not None:  # search_one 自己会兜住异常，这里只是保险
             record.ok = False
@@ -766,7 +812,7 @@ async def run_fetch(name: str, url: str, anonymous: bool = False) -> FetchResult
                 _note_anon_failure(name, exc)
                 raise
         else:
-            result, _ = await _with_keys(name, lambda key: fetch_fn(client, key, url))
+            result, _ = await _with_keys(name, lambda key: fetch_fn(client, key, url), _FETCH_RECORD.get())
     if not isinstance(result, FetchResult):
         raise ProviderError(f"{name} 返回的不是抓取结果")
     result.url = redact(text_of(result.url))

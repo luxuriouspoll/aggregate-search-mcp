@@ -509,6 +509,12 @@ class RuntimeSettings:
     SEARCH_RESPONSE_MAX_BYTES: int
     SEARCH_RESPONSE_MAX_TOKENS: int
     FETCH_BATCH_CONCURRENCY: int
+    FETCH_HOST_LIMIT: int
+    FETCH_ATTEMPT_TIMEOUT: float
+    SHARED_CACHE: bool
+    SEARCH_CACHE_TTL: int
+    EARLY_RETURN_MS: int
+    USAGE_LOG_DETAILS: bool
     FETCH_BATCH_KEYED_LIMIT: int
     FETCH_MAX_CHARS: int
     FETCH_CACHE_MAX_CHARS: int
@@ -612,7 +618,13 @@ def _build_settings(
         SOURCE_PAUSE_SECONDS=number("SOURCE_PAUSE_SECONDS", 60, int, minimum=0),
         SEARCH_RESPONSE_MAX_BYTES=number("SEARCH_RESPONSE_MAX_BYTES", 32768, int, minimum=1024),
         SEARCH_RESPONSE_MAX_TOKENS=max(512, token_limit) if token_limit else 0,
-        FETCH_BATCH_CONCURRENCY=min(8, number("FETCH_BATCH_CONCURRENCY", 3, int, minimum=1)),
+        FETCH_BATCH_CONCURRENCY=min(8, number("FETCH_BATCH_CONCURRENCY", 5, int, minimum=1)),
+        FETCH_HOST_LIMIT=min(8, number("FETCH_HOST_LIMIT", 2, int, minimum=1)),
+        FETCH_ATTEMPT_TIMEOUT=number("FETCH_ATTEMPT_TIMEOUT", 10.0, float, minimum=1.0),
+        SHARED_CACHE=flag("SHARED_CACHE", False),
+        SEARCH_CACHE_TTL=number("SEARCH_CACHE_TTL", 60, int, minimum=0),
+        EARLY_RETURN_MS=number("EARLY_RETURN_MS", 650, int, minimum=0),
+        USAGE_LOG_DETAILS=flag("USAGE_LOG_DETAILS", False),
         FETCH_BATCH_KEYED_LIMIT=number("FETCH_BATCH_KEYED_LIMIT", 2, int, minimum=0),
         FETCH_MAX_CHARS=number("FETCH_MAX_CHARS", 20000, int, minimum=1000),
         FETCH_CACHE_MAX_CHARS=number("FETCH_CACHE_MAX_CHARS", 100000, int, minimum=1000),

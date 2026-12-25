@@ -1,10 +1,32 @@
 # aggregate-search 使用指南
 
-> 本页的安装命令指向已发布的 v0.6.0。源码版 0.6.2 另提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
+> 本页常规安装示例使用已发布的 v0.6.2，开发版功能仅在 0.6.4 源码中可用。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
 
 第一次使用可从下方安装开始。已用旧版的用户可以保留 MCP 注册项、配置和本地用量记录，直接更新程序。完整参数见 [项目介绍](../README.md)。
 
-本指南适用于 **v0.6.0**，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+本指南涵盖 **v0.6.2** 及 0.6.4 开发版，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+
+## 0.6.4 开发版的使用与验证
+
+**匿名优先与提速**。普通 `auto` 查询先检查去重、筛选后的证据。如果启用了 `ENABLE_KEYLESS` 或自建 SearXNG，可先匿名补充。覆盖仍不足时才按策略重试有账号的限流来源，重试计入补搜目标。简单查询有至少两个渠道提供足够证据后再等 `EARLY_RETURN_MS=650` 毫秒，取消未完成的请求。设 0 可关闭。复杂问题、时间或站点筛选、指定厂商、`all` 和手动补搜不走提前返回。取消不代表上游未收到已发出的请求。
+
+**批量抓取**。默认从最多 3 个并发开始，成功时增加、失败或响应慢时收缩，最多 5 个，同主机上限 `FETCH_HOST_LIMIT=2`。优先分配到不同的主机，按剩余轮次给排队的页面保留时间。每页的截止时间同时约束换 Key 重试。运行中重新加载配置后，收紧的批次限额限制后续预占，放宽限额在下一批生效。单个后端默认最多等 `FETCH_ATTEMPT_TIMEOUT=10` 秒，且受搜索超时、当前页面及整批剩余时间约束。抓取读超时按厂商和目标主机隔离，首次暂停最多 15 秒，探测再次失败时按 2 倍、4 倍延长。普通网络故障仍按厂商和操作统计。
+
+**GitHub**。不点名后端即可匿名尝试 README、公开 Raw 文件和标准 Blob 文件。例子是 `https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.2/aggregate_search/__init__.py#L1-L8`。支持 UTF-8 文本，保留缩进。行号直取失败时，普通后端可能返回整页。此时响应会提示范围未核实，结果不会写入行号缓存。公开 Issue、最新 Release 和指定标签的 Release 使用 GitHub 匿名 API，只读取标题和正文。直取使用固定 HTTPS 主机，不跟随跳转。带查询参数、复杂路径、接口受限、内容超限或无法直取时，仍按普通抓取策略处理。只提交适合发给外部服务的公开链接。
+
+**用量与隐私**。在开发虚拟环境中执行以下命令。每次批量请求会记录各个去重后的页面和一个批次汇总，二者通过随机批次号关联。历史记录没有客户端标签时显示 `unknown`。客户端按 MCP 握手中声明的名称分类，只供统计使用，未识别名称归为 `other`。
+
+```sh
+aggregate-search usage 7 --clients --providers
+aggregate-search usage 7 --batches --failures
+aggregate-search usage 7 --json
+```
+
+`keys` 表示带账号的请求尝试数，历史抓取没有换 Key 明细时按一次计。预占不一定产生费用。失败分类包含已成功回退的尝试和未发出的跳过项，不能等同于最终失败页数。`queue_ms` 是各页排队时间之和，`elapsed_ms` 是各批耗时之和。默认不记录原始查询、网址或后端报错。显式设 `USAGE_LOG_DETAILS=true` 才保留脱敏后的详情，开启后本机记录仍可能含敏感信息。切换设置不会清理旧日志。
+
+**跨进程共享**。默认只在当前进程合并相同的并发普通搜索及未指定后端的抓取。保持相同配置和版本时，可在各实例共用的配置目录中设置 `SHARED_CACHE=true`。SQLite 文件 `shared-cache.sqlite3` 仅复用符合条件的匿名结果。简单查询的首轮结果需满足覆盖要求，默认有效 60 秒（`SEARCH_CACHE_TTL`）。网页沿用 `FETCH_CACHE_TTL`，默认 300 秒。两者设 0 可分别关闭。账号结果、带查询参数的网页、含常见签名参数的结果以及带普通 URL 片段的网页不进入共享库。GitHub 的 `#L2-L8` 等行号片段可以缓存。跟随系统代理时，不同代理环境变量的进程使用不同缓存标识。点名厂商、复杂搜索、筛选条件和手动补搜保留独立请求。数据库不可写时降级为普通调用。
+
+共享库的索引使用摘要，但正文和搜索结果以明文保存在本机，可能含网址和用户查询内容。最多保存 64 条，每条至多 512000 字节。过期记录在下次访问时清理。关闭日志不会关闭缓存。若要求不留本地内容，请保持共享关闭，并关闭使用日志。
 
 <a id="1-已有-050不删旧-mcp就地升级"></a>
 
@@ -18,12 +40,12 @@
 |---|---|
 | 首次安装本地源码 | `uv tool install .` |
 | 用本地源码更新已有 uv 工具 | `uv tool install --force --reinstall .` |
-| 首次安装 v0.6.0 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'` |
-| 将已有 uv 工具更新到 v0.6.0 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'` |
+| 首次安装 v0.6.2 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'` |
+| 将已有 uv 工具更新到 v0.6.2 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'` |
 
 首次使用 `uv tool` 时，运行 `uv tool update-shell`，然后**新开终端**，让 `PATH` 生效。若原来用 pipx 或独立虚拟环境管理程序，建议继续用原工具更新，避免多个入口指向不同版本。
 
-在新终端中完成本地检查。标签安装应显示 `0.6.0`，源码安装应与所选提交的版本一致。
+在新终端中完成本地检查。标签安装应显示 `0.6.2`，源码安装应与所选提交的版本一致。
 
 ```powershell
 aggregate-search --version
@@ -78,7 +100,7 @@ aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --f
 
 - 抓取普通 HTTPS GitHub 仓库首页时，不指定 `provider` 会优先从 `raw.githubusercontent.com` 匿名直取默认分支 README，兼容 `.git` 结尾，保留原始仓库链接。若直取失败，会继续尝试常规抓取后端。
 - 用 `web_fetch` 的 `focus` 查英文词、两个字以上的中文词、版本号或数字。返回的 `[start, end)` 是缓存原文中的字符区间。顺序翻页时去掉 `focus`，按上一次返回的下一页位置传 `start_index`，CLI 对应 `--start-index`。
-- 同一进程默认缓存 300 秒，最多 64 篇、每篇 10 万字符、合计 400 万字符。只有网址、指定后端、配置和账号策略兼容且命中有效缓存时才免去重复请求。两条独立 CLI 命令不能共享这份缓存。
+- 同一进程默认缓存 300 秒，最多 64 篇、每篇 10 万字符、合计 400 万字符。只有网址、指定后端、配置和账号策略兼容且命中有效缓存时才免去重复请求。独立 CLI 默认没有共享的内存缓存。开发版可另行开启 `SHARED_CACHE` 复用符合条件的匿名结果。
 
 ### 批量阅读
 
@@ -93,8 +115,8 @@ aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --f
 | 本次只匿名 | 搜索传 `search_mode="free"`，批量抓取传 `free_only=true` | 每次调用单独指定 |
 | 默认只匿名 | `SEARCH_MODE=free` | 搜索仍可显式切换模式。单页和批量抓取都会遵守该默认值。`check` 独立于它 |
 | 禁止发送厂商账号 Key | `SEARCH_NO_ACCOUNT_KEYS=true` | 搜索、单页和批量抓取、`check` 都受此限制，工具参数无法解除 |
-| 匿名不足时自动补搜 | 默认 `SEARCH_MODE=auto` | 若已有账号，匿名通道被拒绝、处于冷却或证据不足时，都可能消耗账号额度 |
-| 交给调用方决定是否补搜 | `AUTO_ESCALATE_MAX=0` | 只关闭自动补搜。若还要关闭匿名受限后立即改用同厂商账号的行为，再设 `ANON_KEY_FALLBACK=false` |
+| 匿名不足时自动补搜 | 默认 `SEARCH_MODE=auto` | 0.6.4 的普通搜索先检查匿名结果的覆盖度，再决定是否需要账号通道。点名厂商时按该厂商的配置调用 |
+| 交给调用方决定是否补搜 | `AUTO_ESCALATE_MAX=0` | 0.6.4 同时停止默认 auto 的限流账号重试。0.6.2 用户另设 `ANON_KEY_FALLBACK=false` |
 
 ### 设置生效顺序
 
@@ -113,7 +135,7 @@ v0.6.0 支持显式点名 Tavily 匿名搜索，无需开启 `ENABLE_KEYLESS`。
 - 若 `PAID_PROVIDERS` 首项为 `tinyfish`（默认）且它可用，自动补搜会先单独试 TinyFish，达到覆盖要求即停止。否则按地域等优先级继续补。TinyFish 的有效结果计入 `AUTO_ESCALATE_MAX=3` 的目标家数。
 - 手动补搜时在同一个 MCP 进程里再次调用 `web_search`。传 `search_mode="escalate"`，保持 `query`、`time_range`、`domains` 相同，还要保持 `exclude_domains` 和实际 `exa_search_type` 相同。去掉 `providers`。手动补搜按批次并发，默认目标为 `ESCALATE_COUNT=3` 家。近期搜索最多保留 32 组、有效期 15 分钟。配置重新加载、进程重启或另开 CLI 后无法复用旧结果。
 - `region` 只影响补搜顺序。`ESCALATE_EXCLUDE` 同时影响自动与手动补搜，默认排除 `perplexity`。点名厂商仍可调用。`SEARCH_PROVIDERS` 限制 `all` 的名单，首轮匿名搜索、点名和补搜另有选择规则。
-- **实际请求可能超过目标家数。** 失败、空结果或全部被过滤时可能递补，换 Key 也会增加尝试次数。`ANON_KEY_FALLBACK=false` 仍允许后续补搜选择账号。搜索返回的成本记录可核对实际使用的通道，最终计费以厂商后台为准。
+- **实际请求可能超过目标家数。** 失败、空结果或全部被过滤时可能递补，换 Key 也会增加尝试次数。`ANON_KEY_FALLBACK=false` 仍允许后续补搜选择其他账号来源。搜索返回的成本记录可核对实际使用的通道，最终计费以厂商后台为准。
 - 首轮某家发生网络故障时，当前 `auto` 会跳过同一家的后续补搜。匿名限流和网络故障分别处理。超过 2,000 字符的 TinyFish 查询会在预占之前拦截，其它可用厂商仍可继续搜索。
 
 ### 验证指定厂商（可能消耗额度）
@@ -145,7 +167,7 @@ MONTHLY_LIMITS=volcengine:450,tavily:300
 
 同一配置目录下的进程通过 `state.db` 共享账号冷却和用量，按本地日历统计。搜索与抓取共用每个 Key 的限额，在调用前预占，失败和换 Key 也可能占额。多个 Key 属于同一上游账号时，厂商可能共享额度。本地计数无法覆盖其它应用的用量。
 
-运行中取消某家上限需在对应日或月配置中显式写 `厂商:0`，删行会让常驻实例保留之前的上限。查看当前进程用 `web_status(usage_days=7)`，终端汇总用 `aggregate-search usage 7`。默认本地记录可能含查询词和网址路径，`USAGE_LOG=false` 可停止新增使用记录，限额计数仍会继续。
+运行中取消某家上限需在对应日或月配置中显式写 `厂商:0`，删行会让常驻实例保留之前的上限。查看当前进程用 `web_status(usage_days=7)`，终端汇总用 `aggregate-search usage 7`。0.6.2 的记录可能含查询词和网址路径，0.6.4 默认省略这些内容。`USAGE_LOG=false` 可停止新增使用记录，限额计数仍会继续。
 
 只有确认账号问题已解决时，才考虑清理本地账号冷却。
 
@@ -163,7 +185,7 @@ aggregate-search reset-cooldown tavily --apply   # 清除该厂商仍有效的�
 | `SEARCH_TIMEOUT=15`、`TOTAL_TIMEOUT=45` | 单次上游请求超时与整次搜索或抓取时限，单位为秒。批量任务排队也计入整批时限 |
 | `SOURCE_FAILURE_THRESHOLD=3`、`SOURCE_PAUSE_SECONDS=60` | 同一进程内按厂商分别统计搜索和抓取。连续 3 次网络故障、超时、HTTP 408 或 5xx 后暂停对应操作 60 秒，期满先放行一次恢复探测。任一设为 0 可关闭 |
 | `FETCH_KEYED_FALLBACKS=2` | 单页自动回退时，累计 2 个账号后端失败后停止尝试其它普通账号后端。点名或 `WEB_FETCH_PROVIDER` 指定的首选后端不计入此项 |
-| `FETCH_BATCH_CONCURRENCY=3`、`FETCH_BATCH_KEYED_LIMIT=2` | 并发可设为 1 至 8。整批最多预占 2 次账号调用，包括首选、点名及换 Key 重试。后者设为 0 即整批匿名 |
+| `FETCH_BATCH_CONCURRENCY=5`（0.6.2 为 3）、`FETCH_BATCH_KEYED_LIMIT=2` | 并发可设为 1 至 8。整批最多预占 2 次账号调用，包括首选、点名及换 Key 重试。后者设为 0 即整批匿名 |
 | `SEARCH_EXCERPT_MAX_CHARS=6000`、`FETCH_MAX_CHARS=20000` | 前者由所有搜索页共享，后者限制单页或整批展示的原文字符。支持的上游还会收到 `FETCH_CACHE_MAX_CHARS=100000` 的字符上限 |
 | `SEARCH_RESPONSE_MAX_BYTES=32768` | 每个 MCP 工具完整返回文本的 UTF-8 字节上限，含引用和标记，最低 1024 字节。预算紧张时可能只显示部分页面或状态信息 |
 
@@ -189,7 +211,7 @@ uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktok
 | 现象 | 建议操作 |
 |---|---|
 | 终端或客户端找不到命令 | 运行 `uv tool update-shell`，重新打开终端和客户端。仍有问题时用 `where.exe aggregate-search` 或 `command -v aggregate-search` 查看实际入口 |
-| 升级后仍显示 0.5.4 | 确认已安装 v0.6.0，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
+| 升级后仍显示 0.5.4 | 确认已安装 v0.6.2，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
 | Windows 报拒绝访问（os error 5） | 先停掉仍占用可执行文件的 MCP 进程，再重跑所选安装命令 |
 | 超时、限流或无结果 | 先查看 `web_status` 中的代理、网络暂停、匿名冷却和本地限额，再用 `--mode free` 单独试查。**`check` 会发出真实请求**，未开硬锁时可能消耗多个账号的额度 |
 | GitHub README 直取超时 | 如已设置 `SEARCH_PROXY`，可在 `PROXY_PROVIDERS` 原有名单中追加 `github`。其他通道默认跟随系统代理 |

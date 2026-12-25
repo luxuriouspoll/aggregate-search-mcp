@@ -157,7 +157,7 @@ def github_repository(url: str) -> tuple[str, str] | None:
     try:
         parts = urlsplit(url)
         if (parts.scheme != 'https' or parts.hostname != 'github.com' or parts.port not in (None, 443)
-                or parts.username or parts.password or parts.query or parts.fragment):
+                or parts.username is not None or parts.query or parts.fragment):
             return None
         match = re.fullmatch(r'/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)/?', parts.path)
         if match:
@@ -169,31 +169,84 @@ def github_repository(url: str) -> tuple[str, str] | None:
     return None
 
 
-async def github_readme(url: str) -> FetchResult | None:
+def github_targets(url):
+    """Return fixed-host requests only. Never forward credentials, queries or redirects."""
     repo = github_repository(url)
-    if repo is None:
+    if repo:
+        base = f"https://raw.githubusercontent.com/{repo[0]}/{repo[1]}/HEAD/"
+        names = ("README.md", "readme.md", "README.rst", "README", "README.MD")
+        return [base + n for n in names], f"{repo[0]}/{repo[1]} README", None, False
+    try:
+        u = urlsplit(url)
+        if (u.scheme != "https" or u.port not in (None, 443) or u.username is not None
+                or u.query or u.hostname not in {"github.com", "raw.githubusercontent.com"}):
+            return None
+    except ValueError:
+        return None
+    pieces = u.path.strip("/").split("/")
+    if len(pieces) < 4 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", pieces[0]):
+        return None
+    if any(p in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.+-]+", p) for p in pieces):
+        return None
+    project = "/".join(pieces[:2])
+    tail = pieces[2:]
+    if u.hostname == "github.com":
+        if tail[0] == "blob" and len(tail) >= 3:
+            tail = tail[1:]
+        elif (not u.fragment and (re.fullmatch(r"issues/[0-9]+", "/".join(tail))
+              or re.fullmatch(r"releases/(latest|tag/[^/]+)", "/".join(tail)))):
+            endpoint = "/".join(tail).replace("releases/tag/", "releases/tags/")
+            return [f"https://api.github.com/repos/{project}/{endpoint}"], project, None, True
+        else:
+            return None
+    lines = None
+    if u.fragment:
+        match = re.fullmatch(r"L([1-9]\d{0,7})(?:-L([1-9]\d{0,7}))?", u.fragment)
+        if not match or int(match[2] or match[1]) < int(match[1]):
+            return None
+        lines = (int(match[1]) - 1, int(match[2] or match[1]))
+    target = f"https://raw.githubusercontent.com/{project}/" + "/".join(tail)
+    return [target], project + "/" + tail[-1], lines, False
+
+
+async def github_readme(url: str) -> FetchResult | None:
+    plan = github_targets(url)
+    if not plan:
         return None
     from .providers import client_for
+    import json
+
+    targets, title, lines, api = plan
     settings = config.get_settings()
-    # Fixed host, no credentials, no redirects. Never calls the GitHub REST API.
-    async with client_for('github') as client:
-        for filename in ('README.md', 'readme.md', 'README.rst', 'README', 'README.MD'):
-            target = f'https://raw.githubusercontent.com/{repo[0]}/{repo[1]}/HEAD/{filename}'
+    async with client_for("github") as client:
+        for target in targets:
             try:
-                async with client.stream('GET', target, follow_redirects=False,
+                async with client.stream("GET", target, follow_redirects=False,
                                          timeout=settings.SEARCH_TIMEOUT) as response:
-                    if response.status_code != 200:
+                    if response.status_code == 404:
                         continue
+                    if response.status_code != 200:
+                        return None
                     data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > 2_000_000:
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        if len(data) + len(chunk) > 2_000_000 or b"\x00" in chunk:
                             return None
                         data.extend(chunk)
-                content = redact(data.decode('utf-8', errors='replace'))
-                if content.strip():
-                    return FetchResult('github', url, f'{repo[0]}/{repo[1]} README',
-                                       content[:settings.FETCH_CACHE_MAX_CHARS], 'anon',
-                                       len(content) > settings.FETCH_CACHE_MAX_CHARS)
-            except httpx.HTTPError:
+                    text = data.decode("utf-8-sig")
+                    if api:
+                        item = json.loads(text)
+                        if not isinstance(item, dict):
+                            return None
+                        title = item.get("title") or item.get("name") or item.get("tag_name")
+                        if not isinstance(title, str) or not isinstance(item.get("body"), str):
+                            return None
+                        text = f"# {title}\n\n{item['body']}"
+                    elif lines:
+                        text = "".join(text.splitlines(keepends=True)[slice(*lines)])
+                    content = redact(text)
+                    if content.strip():
+                        cap = settings.FETCH_CACHE_MAX_CHARS
+                        return FetchResult("github", url, redact(title), content[:cap], "anon", len(content) > cap)
+            except (httpx.HTTPError, ValueError, RecursionError):
                 return None
     return None

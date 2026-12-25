@@ -17,10 +17,11 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html import escape
 from ipaddress import ip_address
@@ -29,7 +30,7 @@ from urllib.parse import quote, urlsplit
 from anyio import fail_after
 from mcp.server.fastmcp import FastMCP
 
-from . import __version__, config, health, runtime_info, usage
+from . import __version__, batching, config, health, runtime_info, shared, usage
 from .budget import ResponseBudget
 from .config import (
     CONFIG_DIR,
@@ -50,6 +51,7 @@ from .providers import (
     batch_quota,
     can_anonymous,
     close_clients,
+    count_fetch_keys,
     enabled_search_providers,
     has_keys,
     key_pool,
@@ -64,6 +66,7 @@ from .providers import (
 from .providers.base import (
     MAX_DOMAINS,
     FetchResult,
+    SearchResult,
     ProviderError,
     filter_results,
     fold_near_duplicates,
@@ -73,8 +76,8 @@ from .providers.base import (
     normalize_time_range,
     scrub_urls,
 )
-from .quality import rank_and_assess
-from .reading import github_readme, prepare_document
+from .quality import is_complex_query, rank_and_assess
+from .reading import github_readme, github_targets, prepare_document
 from .excerpts import excerpt_plan
 from .routing import REGION_LABELS, RegionDecision, normalize_region, order_escalation
 
@@ -186,7 +189,7 @@ def _recent_key(query: str, time_range: str, domains, exclude_domains) -> tuple[
 
 def _channels(record: CallRecord) -> set[str]:
     """这次调用碰过哪些通道。匿名被限流后改用 key 的，两个通道都算试过。"""
-    return ({"anon"} if record.anon_sent else set()) | ({"key"} if record.used_key else set())
+    return ({"anon"} if record.anon_sent or record.cached else set()) | ({"key"} if record.used_key else set())
 
 
 def _mark_tried(tried: dict[str, set[str]], records: list[CallRecord]) -> None:
@@ -352,7 +355,8 @@ async def _escalate(
     if sufficient is not None:
         # auto 不为刚发生网络故障的首轮厂商换通道。手动补搜仍按真实调用记录选取。
         unavailable = {record.provider for record in records if record.upstream_unavailable}
-        queue = [name for name in queue if name not in unavailable]
+        limited = {record.provider for record in records if record.limited}
+        queue = [name for name in queue if name not in unavailable and name not in limited]
     picked: list[str] = []
     with_results = 0
     trial = sufficient is not None and queue[:1] == ["tinyfish"]
@@ -692,6 +696,12 @@ def _render_search(
 
     lines.append("### 提供商状态")
     for record in records:
+        if record.cached:
+            lines.append(f"- {record.label}: 跨进程缓存命中（{record.count} 条）")
+            continue
+        if record.early:
+            lines.append(f"- {record.label}: 已有足够证据，提前结束")
+            continue
         if not record.sent:
             lines.append(f"- {record.label}: 没有发出请求（{_wrap_untrusted(record.error, record.provider)}）")
             continue
@@ -829,7 +839,17 @@ async def web_search(
     # 将请求的 Exa 类型固定到子任务、补搜锁和缓存，避免跨类型复用旧证据。
     with config.use_settings(EXA_SEARCH_TYPE=exa_type):
         if mode != "escalate":
-            return await _search(*args)
+            if requested or mode == "all":
+                return await _search(*args)
+            key = shared.identity("search", *args[:6], *args[7:])
+            try:
+                reply, merged = await shared.once(key, lambda: _search(*args), started + settings.TOTAL_TIMEOUT)
+            except asyncio.TimeoutError:
+                return "搜索等待超时，请稍后重试。"
+            if merged:
+                usage.log_event({"tool": "web_search", "mode": mode, "cache_hit": True, "merged": True,
+                                 "calls": [], "elapsed_ms": int((time.monotonic() - started) * 1000)})
+            return reply
         async with _serialized(query, time_window, site_list, excluded, deadline=started + settings.TOTAL_TIMEOUT) as locked:
             if not locked:
                 return (
@@ -895,7 +915,7 @@ async def _search(
                 plan.append(name)
                 anonymous.add(name)
             elif mode == "auto" and provider_enabled(name):
-                plan.append(name)  # 用户自己把必须带 key 的厂商排进了第一阶段
+                notes[name] = "仅支持账号调用，延后至补搜"
     elif mode == "all":
         stage = "全部已启用"
         plan = enabled_search_providers()
@@ -914,13 +934,58 @@ async def _search(
     if not plan and (requested or mode in ("free", "all")):
         return nothing_available()
 
+    def enough(groups):
+        merged = merge_results(groups)
+        if settings.NEAR_DEDUP:
+            merged, _ = fold_near_duplicates(merged)
+        report = rank_and_assess(query, merged, {})[1]
+        return report.sufficient and report.metrics["检索渠道数"] >= 2
+
     if plan:
-        # auto：匿名通道被限流、而这家又配了 key 时，允许改用 key；free 和点名指定时不允许。
-        fallback = anonymous if mode == "auto" and not free_only and not requested and settings.ANON_KEY_FALLBACK else ()
-        got, _, recs = await run_search(
-            plan, query, per_provider, anonymous, fallback, deadline, time_window, site_list, as_of,
-            exclude_domains=excluded,
-        )
+        quick = (mode in ("auto", "free") and not requested and settings.EARLY_RETURN_MS
+                 and not (time_window or site_list or excluded or is_complex_query(query)))
+        async def first_round():
+            return await run_search(
+                plan, query, per_provider, anonymous, (), deadline, time_window, site_list, as_of,
+                exclude_domains=excluded, ready=enough if quick else None,
+            )
+
+        def pack(first):
+            groups, _, rows = first
+            if (not groups or not all((r.ok or r.early) and r.auth == "anon" and not r.used_key for r in rows)
+                    or not enough(groups)):
+                return None
+            return {name: [asdict(item) for item in group] for name, group in groups.items()}
+
+        def unpack(data):
+            if not isinstance(data, dict) or not data or not set(data) <= set(plan):
+                raise ValueError()
+            groups = {}
+            for name, group in data.items():
+                items = []
+                for raw in group:
+                    item = SearchResult(**raw)
+                    if (not all(isinstance(v, str) for v in (item.url, item.title, item.snippet,
+                                                              item.source, item.published))
+                            or not isinstance(item.rank, int) or not item.url.startswith(("https://", "http://"))):
+                        raise ValueError()
+                    item.dates = tuple((str(k), str(v)) for k, v in item.dates)
+                    item.engines = tuple(map(str, item.engines))
+                    items.append(item)
+                groups[name] = items
+            if not enough(groups):
+                raise ValueError()
+            return groups, {}, [CallRecord(name, ok=True, cached=True, count=len(items), results=items)
+                                for name, items in groups.items()]
+
+        if (settings.SHARED_CACHE and not requested and mode in ("auto", "free")
+                and not (time_window or site_list or excluded or is_complex_query(query))
+                and all(n in anonymous for n in plan)):
+            cache_id = shared.identity("round", query, per_provider, plan, mode, region_choice, as_of.date())
+            (got, _, recs), _ = await shared.cached(cache_id, first_round, deadline,
+                                                     settings.SEARCH_CACHE_TTL, pack, unpack)
+        else:
+            got, _, recs = await first_round()
         results.update(got)
         records.extend(recs)
         _mark_tried(tried, recs)
@@ -931,7 +996,7 @@ async def _search(
                     for name, items in results.items()}
         unique = merge_results(eligible)
         delivered, folded = fold_near_duplicates(unique) if settings.NEAR_DEDUP else (unique, 0)
-        failures = {r.provider: r.error for r in records if not r.ok and r.provider not in results}
+        failures = {r.provider: r.error for r in records if not r.ok and not r.early and r.provider not in results}
         ranked, report = rank_and_assess(query, delivered, failures)
         return eligible, len(unique), ranked, folded, report
 
@@ -947,8 +1012,42 @@ async def _search(
         target = settings.ESCALATE_COUNT
     elif mode == "auto" and not requested and settings.AUTO_ESCALATE_MAX > 0:
         assessment = assess()
+        # Respect opt-in anonymous sources. Assess the filtered evidence before spending any quota.
+        extra = [n for n in REGISTRY if n in keyless_enabled() and n not in plan
+                 and n not in {"keenable", "parallel", "anysearch"}
+                 and n not in settings.ESCALATE_EXCLUDE and not anon_cooling(n)
+                 and not health.pause_reason(n) and REGISTRY[n][0]]
+        if extra and not assessment[-1].sufficient and deadline - time.monotonic() >= _MIN_ROUND_SECONDS:
+            got, _, recs = await run_search(extra, query, per_provider, anonymous=True,
+                deadline=deadline, time_range=time_window, domains=site_list, as_of=as_of, exclude_domains=excluded)
+            results.update(got)
+            records.extend(recs)
+            _mark_tried(tried, recs)
+            phases.append(("匿名补充", extra))
+            assessment = assess()
+        # Rate-limited sources retry one at a time, within the existing automatic budget.
+        retries = 0
+        if settings.ANON_KEY_FALLBACK and not free_only:
+            for initial in list(records):
+                if (assessment[-1].sufficient or retries >= settings.AUTO_ESCALATE_MAX
+                        or deadline - time.monotonic() < _MIN_ROUND_SECONDS):
+                    break
+                name = initial.provider
+                if (not initial.limited or name in settings.ESCALATE_EXCLUDE or not has_keys(name)
+                        or not key_pool(name).usable()):
+                    continue
+                got, _, recs = await run_search([name], query, per_provider, deadline=deadline,
+                    time_range=time_window, domains=site_list, as_of=as_of, exclude_domains=excluded)
+                for record in recs:
+                    record.fallback = True
+                results.update(got)
+                records.extend(recs)
+                _mark_tried(tried, recs)
+                phases.append(("限流后补搜", [name]))
+                retries += 1
+                assessment = assess()
         if not assessment[-1].sufficient:
-            target = settings.AUTO_ESCALATE_MAX
+            target = settings.AUTO_ESCALATE_MAX - retries
 
     escalated: list[str] = []
     decision: RegionDecision | None = None
@@ -993,14 +1092,15 @@ async def _search(
     merged = delivered_items[:limit]
     omitted = max(0, len(delivered_items) - len(merged))
 
-    called = list(dict.fromkeys(r.provider for r in records if r.sent))
+    called = list(dict.fromkeys(r.provider for r in records if r.sent or r.cached))
     with_hits = [name for name in called if eligible.get(name)]
     empty = [name for name in called if name in results and not results[name]]
     filtered = [name for name in called if results.get(name) and not eligible.get(name)]
     for record in records:
         if record.ok:
             record.filtered_count = len(eligible.get(record.provider, ()))
-    failed = [name for name in called if name not in results]
+    failed = [name for name in called if name not in results and not any(
+        rec.provider == name and rec.early for rec in records)]
     raw = sum(len(items) for items in results.values())
     headline = (
         f"本次查询 **{len(called)} 家**，有效返回 **{len(with_hits)} 家**"
@@ -1019,6 +1119,8 @@ async def _search(
     )
 
     audit = [quality.as_markdown()]
+    if any(r.cached for r in records):
+        audit.append("- 首轮来自匿名共享缓存，本轮没有重复请求。")
     if "exa" in called or "exa" in carried:
         audit.append(f"- Exa 检索类型: {settings.EXA_SEARCH_TYPE}")
     if config.force_anonymous():
@@ -1067,6 +1169,7 @@ async def _search(
         "explicit": bool(requested),
         "exa_search_type": settings.EXA_SEARCH_TYPE if "exa" in called or "exa" in carried else None,
         "calls": [record.as_log() for record in records],
+        "cache_hit": any(r.cached for r in records),
         "escalated": escalated,
         "gate": "pass" if quality.sufficient else "fail",
         "unique": unique,
@@ -1128,7 +1231,7 @@ def _fetch_description() -> str:
 
 未指定后端时按配置依次尝试，优先走匿名；某个后端失败或正文过短时会按策略复核。当前顺序及账号策略见 web_status。
 服务端禁止发送账号 key 时，指定后端也只能用匿名通道。
-GitHub 仓库首页优先匿名直取 README，具体 Issue/Release 等页面保持原目标。
+GitHub 仓库首页、公开 Raw/Blob 文件和行号片段、Issue 与 Release 正文优先匿名直取。
 
 Args:
     url: 要抓取的网页地址（http / https）
@@ -1231,25 +1334,81 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
         })
         prefix = f"抓取后端: {cached.provider}（缓存命中，零额外 HTTP 请求，{settings.FETCH_CACHE_TTL} 秒内有效）\n\n"
         return _FetchedPage(prefix, cached)
-    if not explicit:
+
+    async def download():
+        return await _download_page(url, explicit, deadline, chain, cache_key, target, started)
+
+    def encode(page):
+        if (isinstance(page, _FetchedPage) and page.result.auth == "anon" and page.result.url == url
+                and (not target.fragment or page.result.provider == "github")):
+            return asdict(page.result)
+        return None
+
+    def decode(data):
+        result = FetchResult(**data)
+        if (result.provider not in (*FETCH_PROVIDERS, "github") or result.auth != "anon"
+                or (target.fragment and result.provider != "github")
+                or result.url != url or not isinstance(result.content, str) or not result.content
+                or not isinstance(result.title, str) or len(result.content) > settings.FETCH_CACHE_MAX_CHARS):
+            raise ValueError()
+        return _FetchedPage(f"抓取后端: {result.provider}（共享缓存命中，匿名）\n\n", result)
+
+    key = shared.identity("page", explicit, url, free_only)
+
+    async def resolve():
+        if (not settings.SHARED_CACHE or target.query
+                or target.fragment and not (target.hostname == "github.com"
+                                            and re.fullmatch(r"L[1-9]\d{0,7}(?:-L[1-9]\d{0,7})?", target.fragment))):
+            return await download(), False
+        return await shared.cached(key, download, deadline, settings.FETCH_CACHE_TTL, encode, decode)
+
+    if explicit or not settings.FETCH_CACHE_TTL:
+        return await download()
+    try:
+        (page, from_disk), joined = await shared.once(key, resolve, deadline)
+    except asyncio.TimeoutError:
+        return "等待同一网址超时。"
+    if from_disk or joined:
+        result = page.result if isinstance(page, _FetchedPage) else None
+        usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "cache_hit": bool(result),
+                         "merged": joined, "backend": result.provider if result else "",
+                         "auth": result.auth if result else "", "attempts": [],
+                         "chars": len(result.content) if result else 0,
+                         "elapsed_ms": int((time.monotonic() - started) * 1000)})
+    return page
+
+
+async def _download_page(url, explicit, deadline, chain, cache_key, target, started):
+    settings = config.get_settings()
+    attempts: list[dict] = []
+    direct_plan = None if explicit else github_targets(url)
+    if direct_plan:
+        direct_error = "GitHub 直取未获得有效内容"
         try:
-            remaining = deadline - time.monotonic()
+            direct_started = time.monotonic()
+            remaining = deadline - direct_started
             if remaining <= 0:
                 return "已到总时限，该项未发出请求。"
-            direct = await asyncio.wait_for(github_readme(url), timeout=min(settings.SEARCH_TIMEOUT, remaining))
-        except (asyncio.TimeoutError, ProviderError):
+            direct = await asyncio.wait_for(github_readme(url), timeout=min(
+                settings.SEARCH_TIMEOUT, settings.FETCH_ATTEMPT_TIMEOUT, remaining / 2))
+        except asyncio.TimeoutError:
+            direct_error = "GitHub 直取超时"
+            direct = None
+        except ProviderError:
             direct = None
         if direct is not None:
             _fetch_cache_put(cache_key, direct)
             usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "github",
                              "auth": "anon", "cache_hit": False, "chars": len(direct.content),
-                             "attempts": [{"p": "github", "auth": "anon", "ok": True}],
+                             "attempts": [{"p": "github", "auth": "anon", "ok": True,
+                                           "ms": int((time.monotonic() - direct_started) * 1000)}],
                              "elapsed_ms": int((time.monotonic() - started) * 1000)})
-            return _FetchedPage("抓取后端: github（README 匿名直取）\n\n", direct)
-
+            kind = "README" if direct.title.endswith(" README") else "公开内容"
+            return _FetchedPage(f"抓取后端: github（{kind} 匿名直取）\n\n", direct)
+        attempts.append({"p": "github", "auth": "anon", "ok": False, "err": direct_error,
+                         "ms": int((time.monotonic() - direct_started) * 1000)})
 
     failures: list[str] = []
-    attempts: list[dict] = []
     best = None
     successes = 0
     short = ""            # 第一个返回过短正文的后端
@@ -1257,7 +1416,7 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
     keyed_failures = 0
     skipped: list[str] = []
     out_of_time = False
-    for name, anonymous in chain:
+    for index, (name, anonymous) in enumerate(chain):
         if short and rechecked:
             break
         label = _fetch_label(name, anonymous)
@@ -1269,22 +1428,26 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
             skipped.append(label)
             continue
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or (remaining < 2 and attempts):
+        if remaining <= 0 or (remaining < .15 and attempts):
             out_of_time = True
             break
         was_short = bool(short)
         tick = time.monotonic()
         result = None
         sent = True
+        attempt = min(settings.FETCH_ATTEMPT_TIMEOUT, settings.SEARCH_TIMEOUT, remaining)
+        if index + 1 < len(chain):
+            attempt = min(attempt, remaining * .60)
         try:
-            async with health.protect(name, "fetch"):
-                result = await asyncio.wait_for(
-                    run_fetch(name, url, anonymous), timeout=remaining
-                )
+            with count_fetch_keys(name, deadline=tick + attempt) as counter:
+                async with health.protect(name, "fetch", site=target.hostname.lower().rstrip(".")):
+                    result = await asyncio.wait_for(
+                        run_fetch(name, url, anonymous), timeout=attempt
+                    )
             message = ""
         except asyncio.TimeoutError:
-            message = f"超过总时限 {settings.TOTAL_TIMEOUT:g} 秒，已放弃"
-            out_of_time = True
+            message = f"抓取超时（{attempt:.1f} 秒）"
+            out_of_time = time.monotonic() >= deadline
         except ProviderError as exc:
             message = redact(str(exc))
             sent = exc.sent
@@ -1305,6 +1468,8 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
                 # 后端的报错里常常带着被抓的网址（可能已被截断或脱敏过），落盘前去掉所有网址的参数
                 "ms": cost, "err": scrub_urls(message)[:160],
             }
+            if keyed:
+                entry["keys"] = counter.keys_tried
             if not sent:
                 entry["sent"] = False
             attempts.append(entry)
@@ -1314,6 +1479,8 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
         successes += 1
         size = len(result.content)
         attempts.append({"p": name, "auth": result.auth, "ok": True, "ms": cost, "chars": size})
+        if keyed:
+            attempts[-1]["keys"] = counter.keys_tried
         if best is None or size > len(best.content):
             best = result
         if explicit or size >= settings.FETCH_MIN_CHARS:
@@ -1360,7 +1527,11 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
                 f"提示: 正文只有 {len(best.content)} 字符，且没能用别的后端复核成功——"
                 "页面可能本身很短，也可能需要登录或有反爬。可用 provider 参数指定后端再试。\n\n"
             )
-    _fetch_cache_put(cache_key, best)
+    if direct_plan and target.fragment:
+        # Third-party backends can ignore anchors and return the entire file.
+        prefix += "GitHub 直取失败，备用后端返回的行号范围未核实，本次内容未缓存。\n\n"
+    else:
+        _fetch_cache_put(cache_key, best)
     return _FetchedPage(prefix, best)
 
 
@@ -1382,18 +1553,25 @@ async def web_fetch_batch(
     if not isinstance(focus, str) or type(free_only) is not bool:
         return "focus 必须是文本，free_only 必须是布尔值。"
     settings = config.get_settings()
-    deadline = time.monotonic() + settings.TOTAL_TIMEOUT
-    slots = asyncio.Semaphore(settings.FETCH_BATCH_CONCURRENCY)
+    started = time.monotonic()
+    deadline = started + settings.TOTAL_TIMEOUT
     urls = [url.strip() for url in urls]
     unique = list(dict.fromkeys(urls))
+    identifier = uuid.uuid4().hex
 
-    async def read(url):
-        async with slots:
+    async def read(url, page_end):
+        queued = int((time.monotonic() - started) * 1000)
+        with usage.batch_item(identifier, queued) as item:
             try:
-                return await _fetch_page(url, provider, deadline)
+                result = await _fetch_page(url, provider, page_end)
             except Exception as exc:
-                # 单个后端异常不影响其它网址；不回显任意上游异常或请求凭据。
-                return f"抓取失败（{type(exc).__name__}）"
+                result = f"抓取失败（{type(exc).__name__}）"
+            if not item.get("logged") and isinstance(result, str):
+                reason = ("deadline" if "超时" in result or "时限" in result
+                          else "internal" if result.startswith("抓取失败（") else "rejected")
+                usage.log_event({"tool": "web_fetch", "backend": "", "attempts": [],
+                                 "failure": reason, "elapsed_ms": max(0, int((time.monotonic() - started) * 1000) - queued)})
+            return result
 
     anonymous = (free_only or not settings.FETCH_BATCH_KEYED_LIMIT
                  or settings.SEARCH_MODE == "free" or config.force_anonymous())
@@ -1401,8 +1579,12 @@ async def web_fetch_batch(
     with config.use_settings(**overrides), batch_quota(
         0 if anonymous else settings.FETCH_BATCH_KEYED_LIMIT, deadline
     ) as quota:
-        pages = dict(zip(unique, await asyncio.gather(*(read(url) for url in unique))))
+        pages, peak = await batching.dispatch(unique, read, deadline, settings, time.monotonic)
 
+    usage.log_event({"tool": "web_fetch_batch", "batch_id": identifier, "requested": len(urls),
+                     "unique": len(unique), "failed": sum(isinstance(v, str) for v in pages.values()),
+                     "peak": peak, "reserved": quota.reserved,
+                     "elapsed_ms": int((time.monotonic() - started) * 1000)})
     header = f"批量抓取 {len(urls)} 项，去重后 {len(unique)} 个网址，账号预占 {quota.reserved}/{quota.limit} 次。"
     if focus.strip():
         # 多篇长文聚焦不占用异步事件循环，此时所有网络请求都已结束。
@@ -1561,9 +1743,9 @@ def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
     if not config.force_anonymous():
         keyed_first = [n for n in settings.FREE_PROVIDERS if n in REGISTRY and not can_anonymous(n) and has_keys(n)]
         if keyed_first:
-            lines.append("- auto 首轮额外使用账号 key: " + ", ".join(keyed_first))
+            lines.append("- 下列厂商仅支持账号调用，已延后至补搜候选: " + ", ".join(keyed_first))
         if ready[:1] == ["tinyfish"] and settings.AUTO_ESCALATE_MAX:
-            lines.append("- auto 覆盖不足时先单独补查 TinyFish（需 key），足够即停。额度和计费取决于厂商套餐。")
+            lines.append("- auto 在匿名补充和限流重试后仍缺少证据时，按补搜顺序单独尝试 TinyFish（需 key），足够即停。额度和计费取决于厂商套餐。")
     lines.append(
         f"- 当前可用于补搜的带 key 厂商: {', '.join(ready) or '无（没配 key，或都在冷却 / 已到用量上限）'}"
     )
@@ -1593,13 +1775,18 @@ def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
     lines.append(f"- 单家超时 {settings.SEARCH_TIMEOUT:g} 秒；一次搜索 / 抓取的总时限 {settings.TOTAL_TIMEOUT:g} 秒")
     if settings.SOURCE_FAILURE_THRESHOLD and settings.SOURCE_PAUSE_SECONDS:
         lines.append(f"- 同一厂商搜索、抓取分别计数，连续 {settings.SOURCE_FAILURE_THRESHOLD} 次网络故障后"
-                     f"暂停 {settings.SOURCE_PAUSE_SECONDS} 秒，期满仅放行一次恢复探测。")
+                     f"暂停 {settings.SOURCE_PAUSE_SECONDS} 秒，期满仅放行一次恢复探测。"
+                     "抓取读超时按目标网站隔离，恢复探测连续失败时延长暂停。")
     else:
         lines.append("- 网络故障自动暂停已关闭。")
     lines.append(f"- 批量抓取 1 至 8 个网址，最多 {settings.FETCH_BATCH_CONCURRENCY} 个并发，"
                  f"整批账号预占上限 {0 if config.force_anonymous() or settings.SEARCH_MODE == 'free' else settings.FETCH_BATCH_KEYED_LIMIT} 次（含换 key 重试）。")
     lines.append("")
 
+    lines.append(f"- 单次抓取后端时限 {settings.FETCH_ATTEMPT_TIMEOUT:g} 秒，同一主机最多 {settings.FETCH_HOST_LIMIT} 个并发。")
+    lines.append(f"- 简单查询提前返回等待 {settings.EARLY_RETURN_MS} ms（0 关闭），"
+                 f"匿名跨进程缓存{'已开启' if settings.SHARED_CACHE else '已关闭'}，"
+                 f"用量日志{'已关闭' if not settings.USAGE_LOG else '含详情' if settings.USAGE_LOG_DETAILS else '仅统计'}。")
     lines.append(f"- 单页展示 {settings.FETCH_MAX_CHARS} 字符；单文档缓存 {settings.FETCH_CACHE_MAX_CHARS} 字符；共享摘录预算 {settings.SEARCH_EXCERPT_MAX_CHARS} 字符")
     output_limit = f"- MCP 工具的完整返回文本上限 {settings.SEARCH_RESPONSE_MAX_BYTES} 字节"
     if settings.SEARCH_RESPONSE_MAX_TOKENS:

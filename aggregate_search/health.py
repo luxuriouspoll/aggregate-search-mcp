@@ -24,6 +24,7 @@ class _State:
     failures: int = 0
     until: float | None = None
     probing: bool = False
+    backoff: int = 0
 
 
 _states: dict[tuple[str, str], _State] = {}
@@ -63,51 +64,81 @@ def is_network_failure(exc: Exception) -> bool:
     return isinstance(exc, (httpx.TransportError, TimeoutError, asyncio.TimeoutError))
 
 
+def _state(key, settings):
+    state = _states.get(key)
+    if not state or state.revision != settings.revision:
+        state = _State(settings.revision)
+        if settings.revision == config.get_live_settings().revision:
+            if len(_states) >= 512 and key[1].startswith("fetch:"):
+                victim = next((k for k, v in _states.items()
+                               if k[1].startswith("fetch:") and not v.probing), None)
+                if victim:
+                    _states.pop(victim)
+            _states[key] = state
+    return state
+
+
+def _finish(key, state, failure, settings):
+    # Ignore completions from before a pause, a successful probe or a config reload.
+    if _states.get(key) is not state:
+        return
+    state.probing = False
+    if failure is None:
+        return
+    if not failure:
+        if state.until is not None:
+            _states[key] = _State(state.revision)
+        else:
+            state.failures = 0
+        return
+    state.failures += 1
+    if state.failures >= settings.SOURCE_FAILURE_THRESHOLD:
+        delay = settings.SOURCE_PAUSE_SECONDS
+        if key[1].startswith("fetch:"):
+            delay = min(delay, 15)
+        until = monotonic() + delay * 2 ** state.backoff
+        _states[key] = _State(state.revision, state.failures, until, backoff=min(2, state.backoff + 1))
+
+
 @asynccontextmanager
-async def protect(name: str, operation: str, record: CallRecord | None = None):
-    """在匿名计数和账号预占之前判断，网络失败不会回退到同一家的其它 key。"""
+async def protect(name: str, operation: str, record: CallRecord | None = None, *, site: str = ""):
+    """Separate slow destination sites from failures reaching the fetch provider itself."""
     settings = config.get_settings()
     if not settings.SOURCE_FAILURE_THRESHOLD or not settings.SOURCE_PAUSE_SECONDS:
         yield
         return
     key = (name, operation)
+    local = (name, "fetch:" + site) if site and operation == "fetch" else None
     with _lock:
-        state = _states.get(key)
-        if not state or state.revision != settings.revision:
-            state = _State(settings.revision)
-            # 热加载前启动的请求可能此时才排到调用，不得覆盖新配置的状态。
-            if settings.revision == config.get_live_settings().revision:
-                _states[key] = state
-        if reason := _reason(state):
-            raise ProviderError(reason, sent=False)
-        state.probing = state.until is not None
+        state = _state(key, settings)
+        scoped = _state(local, settings) if local else None
+        for candidate in (state, scoped):
+            if candidate and (reason := _reason(candidate)):
+                raise ProviderError(reason, sent=False)
+        for candidate in (state, scoped):
+            if candidate:
+                candidate.probing = candidate.until is not None
 
-    failed = None
+    failed = site_failed = None
     try:
         yield
-        failed = False
+        failed = site_failed = False
     except Exception as exc:
         if is_network_failure(exc):
-            failed = True
+            if scoped and (isinstance(exc, (asyncio.TimeoutError, httpx.ReadTimeout))
+                           or "ReadTimeout" in str(exc)):
+                site_failed = True
+            else:
+                failed = True
         elif isinstance(exc, ProviderError) and exc.sent:
-            failed = False  # 已收到非网络错误的响应，打断连续故障计数。
+            failed = site_failed = False
         raise
     except asyncio.CancelledError:
-        # 搜索调度器在总时限到达时显式标记，避免依据事件循环的定时误差猜测。
-        # 抓取在 wait_for 外层拦截 TimeoutError。主动取消只释放探测资格。
         if record is not None and record.timed_out and record.sent:
             failed = True
         raise
     finally:
         with _lock:
-            if _states.get(key) is state:
-                state.probing = False
-                if failed:
-                    state.failures += 1
-                    if state.failures >= settings.SOURCE_FAILURE_THRESHOLD:
-                        # 换掉状态对象，旧请求的迟到结果不能解除或延长这次暂停。
-                        until = monotonic() + settings.SOURCE_PAUSE_SECONDS
-                        _states[key] = _State(state.revision, state.failures, until)
-                elif failed is False:
-                    state.failures = 0
-                    state.until = None
+            _finish(key, state, failed, settings)
+            if scoped:
+                _finish(local, scoped, site_failed, settings)

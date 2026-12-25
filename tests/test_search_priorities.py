@@ -1,5 +1,6 @@
 """Offline checks for configured search order, key budgets and follow-up queries."""
 import unittest
+import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import patch
@@ -39,6 +40,50 @@ def mock_sources(rows, **overrides):
 
 
 class SearchPriorities(unittest.IsolatedAsyncioTestCase):
+    async def test_opt_in_free_supplement_precedes_any_account(self):
+        with mock_sources({"tavily": 4}, ENABLE_KEYLESS=True) as calls:
+            reply = await server.web_search("Python", search_mode="auto")
+            self.assertIn(("tavily", False), calls)
+            self.assertFalse(any(key for _, key in calls))
+            self.assertIn("匿名补充", reply)
+
+    async def test_duplicate_auto_calls_share_one_account_attempt(self):
+        with mock_sources({"tinyfish": 5}) as calls:
+            replies = await asyncio.gather(*(server.web_search("Python") for _ in range(3)))
+            self.assertEqual(calls.count(("tinyfish", True)), 1)
+            self.assertEqual(len(set(replies)), 1)
+
+    async def test_disabled_limit_retry_does_not_reenter_automatic_queue(self):
+        with (mock_sources({}, ANON_KEY_FALLBACK=False, API_KEYS={"parallel": ("fake-key",)}) as calls,
+              patch.object(providers, "anon_cooling", side_effect=lambda p: 30 if p == "parallel" else 0)):
+            await server.web_search("Python", search_mode="auto")
+        self.assertNotIn(("parallel", True), calls)
+
+    async def test_enough_anonymous_evidence_does_not_spend_a_key(self):
+        with (mock_sources({"keenable": 3, "anysearch": 3}, API_KEYS={"parallel": ("fake-key",)}) as calls,
+              patch.object(providers, "anon_cooling", side_effect=lambda p: 30 if p == "parallel" else 0)):
+            reply = await server.web_search("Python", search_mode="auto")
+        self.assertFalse(any(key for _, key in calls))
+        self.assertIn("没有发送任何账号", reply)
+
+    async def test_fast_return_requires_real_coverage_and_simple_query(self):
+        finished = []
+
+        async def slow(*args):
+            await asyncio.sleep(.2)
+            finished.append(True)
+            return []
+
+        with (mock_sources({"keenable": 3, "parallel": 3}, EARLY_RETURN_MS=10, AUTO_ESCALATE_MAX=0),
+              patch.dict(providers.REGISTRY, {"anysearch": (slow, None)})):
+            reply = await server.web_search("Python", search_mode="free")
+            self.assertIn("提前结束", reply)
+            self.assertEqual(finished, [])
+            await server.web_search("Python 最新", search_mode="free")
+            await server.web_search("Python", search_mode="free", domains=["example.org"])
+            await server.web_search("Python", search_mode="free", providers=["anysearch"])
+        self.assertEqual(len(finished), 3)
+
     def test_defaults(self):
         cfg = config.get_settings()
         self.assertEqual(cfg.DAILY_LIMITS["baidu"], 40)

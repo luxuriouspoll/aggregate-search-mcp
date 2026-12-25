@@ -25,6 +25,7 @@ def _fake_key(name: str, number: int = 1) -> str:
 
 
 SANDBOX_ENV: dict[str, str] = {
+    "USAGE_LOG_DETAILS": "true",  # Also test redaction for the opt-in legacy detail view.
     "TAVILY_API_KEYS": ",".join(_fake_key("tavily", number) for number in (1, 2)),
     "VOLCENGINE_API_KEY": _fake_key("volcengine"),
     "QUERIT_API_KEY": _fake_key("querit"),
@@ -1051,7 +1052,7 @@ def t_bearer_token_redacted():
     with tempfile.TemporaryDirectory(prefix="bearer-", dir=os.environ["AGGREGATE_SEARCH_HOME"]) as directory:
         home = Path(directory)
         _write_env(home / ".env", {"MCP_HTTP_TOKEN": _fake_key("http-bearer"), "VOLCENGINE_API_KEY": _fake_key("volcengine")})
-        _run_sandbox_child(home, _child_bearer_token)
+        _run_sandbox_child(home, _child_bearer_token, USAGE_LOG_DETAILS="true")
 
 
 def _child_bearer_token() -> None:
@@ -3975,6 +3976,10 @@ async def t_github_reading():
     seen = []
     def handler(request):
         seen.append(str(request.url))
+        if request.url.host == "api.github.com":
+            assert request.url.path == "/repos/owner/repo/issues/1"
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={"title": "Issue", "body": "public body"})
         assert request.url.host == "raw.githubusercontent.com" and "authorization" not in request.headers
         if request.url.path.endswith("README.md"):
             return httpx.Response(404)
@@ -3990,7 +3995,7 @@ async def t_github_reading():
         output = await server.web_fetch(url)
         assert f'url="{url}"' in output and "README 匿名直取" in output
         assert "raw.githubusercontent.com" not in output
-        assert await github_readme(url + "/issues/1") is None
+        assert "public body" in (await github_readme(url + "/issues/1")).content
     def redirect(request):
         return httpx.Response(302, headers={"location": "https://evil.example/"})
     @asynccontextmanager

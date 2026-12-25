@@ -148,10 +148,17 @@ def cmd_reset_cooldown(provider: str, *, apply: bool) -> int:
     return 0
 
 
-def cmd_usage(days: int) -> int:
+def cmd_usage(days: int, sections=(), as_json=False) -> int:
+    import json
     from . import usage
 
-    print(usage.summarize(days))
+    if sections or as_json:
+        data = usage.report(days)
+        if sections:
+            data = {k: v for k, v in data.items() if k in ("days", "totals", *sections)}
+        print(json.dumps(data, ensure_ascii=False, indent=2) if as_json else usage.format_report(data, sections))
+    else:
+        print(usage.summarize(days))
     return 0
 
 
@@ -365,6 +372,10 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
 
     p = sub.add_parser("usage", help="查看本地使用记录汇总")
     p.add_argument("days", nargs="?", type=int, default=7, help="统计最近几天，默认 7")
+    for name, label in (("clients", "客户端"), ("providers", "厂商"), ("batches", "批次"),
+                        ("failures", "失败及跳过原因")):
+        p.add_argument("--" + name, dest="sections", action="append_const", const=name, help="查看" + label)
+    p.add_argument("--json", action="store_true", help="仅输出汇总统计，不显示查询与网址")
 
     p = sub.add_parser("selftest", help="离线自测（不联网、不动你的配置）")
     p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
@@ -407,7 +418,7 @@ def main(argv: list[str] | None = None) -> None:
     elif command == "reset-cooldown":
         code = cmd_reset_cooldown(args.provider, apply=args.apply)
     elif command == "usage":
-        code = cmd_usage(args.days)
+        code = cmd_usage(args.days, args.sections, args.json)
     elif command == "search":
         code = cmd_search(args)
     elif command == "fetch":

@@ -11,12 +11,12 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
-**The source tree is at 0.6.2.** It includes the 0.6.1 version checks, local instance discovery and isolated development profiles, plus opt-in side-by-side upgrades and rollback. The Git installation below uses the published v0.6.0 tag. The default transport is still stdio.
+**The development version is 0.6.4.** It includes the 0.6.1 version checks, local instance discovery and isolated development profiles, plus opt-in side-by-side upgrades and rollback. The Git installation below uses the published v0.6.2 tag. The default transport is still stdio.
 
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.0** from its Git tag.
+Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.2** from its Git tag.
 
 ```sh
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'
 ```
 
 For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. Version 0.6.1 adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
@@ -25,7 +25,7 @@ From 0.6.1, use `aggregate-search instances --json` to check registered services
 
 With a separate, unmarked 0.6.2 installation and uv, use `aggregate-search managed check 0.6.0` to inspect a published wheel. `managed upgrade VERSION` verifies the digest, installs into a fresh environment and runs offline tests before switching. Only clients explicitly configured with `managed run` (stdio) follow this selection after reconnecting. Use `managed status` to see both versions and `managed rollback` to revalidate and switch back. The first install has no rollback target. Settings, usage data and existing installs stay in place. For a version without a GitHub Release, pass `--wheel PATH --sha256 HEX` from a trusted build. See the [upgrade guide](docs/upgrade.md).
 
-Version 0.6.0 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.0` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
+Version 0.6.2 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.2` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 
 To replace an existing uv tool, stop its MCP processes first, especially on Windows. Add `--force --reinstall` after `uv tool install` in the chosen command. Keep the existing client entry, configuration and quota database. A client running a pinned `uvx` command will continue using that build until you change the entry.
 
@@ -77,7 +77,7 @@ aggregate-search search 'Python TaskGroup' --mode free --providers tavily --excl
 | `web_search` option | CLI | Behavior |
 |---|---|---|
 | `search_mode="free"` | `--mode free` | Use only anonymous channels for this search, even when naming a provider. |
-| `search_mode="auto"` | `--mode auto` | By default, try anonymous providers first. If a provider rejects an anonymous request or its anonymous channel is in cooldown, the server may retry with a configured key. Insufficient coverage triggers additional providers. |
+| `search_mode="auto"` | `--mode auto` | By default, try anonymous providers first. Account retries wait for a quality check of anonymous results. Simple unfiltered queries may finish early once two sources provide sufficient evidence. Insufficient coverage triggers additional providers. |
 | `search_mode="escalate"` | `--mode escalate` | Select additional providers in batches. Omit `providers`. A new CLI process has no previous results to merge. |
 | `search_mode="all"` | `--mode all` | Query enabled search providers, subject to `SEARCH_PROVIDERS`. This can use quota from multiple accounts. |
 | `providers=["exa"]` | `--providers exa` | Query only the named providers, usually with their configured keys. No automatic expansion. |
@@ -126,9 +126,15 @@ aggregate-search fetch 'https://github.com/modelcontextprotocol/modelcontextprot
 aggregate-search fetch-batch 'https://docs.python.org/3/library/asyncio.html' 'https://docs.python.org/3/library/asyncio-task.html' --focus TaskGroup --free-only
 ```
 
-- For **GitHub repository homepages** over HTTPS (including a trailing `.git`), the server first tries the README from `raw.githubusercontent.com` at `HEAD` unless you specify a backend. The server keeps the repository citation, follows no redirects and uses no REST API. A failed direct read can fall back to the usual fetch chain.
+- For **GitHub repository homepages** over HTTPS (including a trailing `.git`), the server first tries the README from `raw.githubusercontent.com` at `HEAD` unless you specify a backend. Public raw files and blob links can be read directly with line anchors. Public issues and releases use the anonymous GitHub API. The original citation is retained and direct reads reject redirects. A failed direct read can fall back to the usual fetch chain. For line links the server flags an unverified fallback and leaves it out of both caches.
 - On **long pages**, use `focus` to find relevant passages, including numbers and versions. For sequential reading, omit `focus` and pass the returned character offset as `start_index` or `--start-index`. A compatible in-process cache hit avoids another HTTP request. Defaults are 300 seconds, 64 documents, 100,000 characters per document and 4 million characters in total.
-- For **batch reads**, pass 1–8 URLs in the `urls` list to `web_fetch_batch`. The server reads each distinct URL once and reports results in input order. `provider` and `focus` apply to all pages. The batch shares one deadline, 3 concurrent slots and 2 account reservations by default, including explicit backends and key rotations. Set `FETCH_BATCH_CONCURRENCY` (1–8) and `FETCH_BATCH_KEYED_LIMIT` to adjust them. A limit of 0 or `free_only=true` forces anonymous reads. Continue individual pages with `web_fetch`.
+- For **batch reads**, pass 1–8 URLs in the `urls` list to `web_fetch_batch`. The server reads each distinct URL once and reports results in input order. `provider` and `focus` apply to all pages. By default a batch starts with up to 3 requests and adjusts to a maximum of 5 (2 per host). Pages share a deadline, with time reserved for queued hosts. The default limit of 2 account reservations covers explicit backends and retries. A tighter limit takes effect for new reservations as soon as the server reloads it. Set `FETCH_BATCH_CONCURRENCY` (1–8) and `FETCH_BATCH_KEYED_LIMIT` to adjust them. A limit of 0 or `free_only=true` forces anonymous reads. Continue individual pages with `web_fetch`.
+
+## Usage and privacy in 0.6.4
+
+Run `aggregate-search usage 7 --clients --providers --batches --failures` or use `--json` for aggregate data. By default new events omit queries, URLs and raw errors. Existing files remain unchanged. `USAGE_LOG_DETAILS=true` opts into detailed local history.
+
+Concurrent matching requests can share work. `SHARED_CACHE=true` also enables a local SQLite cache of eligible anonymous results and public page text across processes. It is off by default. Search entries expire after `SEARCH_CACHE_TTL=60` seconds and pages follow `FETCH_CACHE_TTL`. Expired entries are removed on subsequent access. Account responses, pages with URL queries and most fragments are excluded. Matching GitHub line anchors are allowed. When the system proxy is enabled, the cache key includes the proxy environment. Cache files may contain sensitive text even if logging is off.
 
 ## Configuration, traffic and quotas
 

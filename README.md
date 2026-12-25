@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **源码版 0.6.2** 新增可选的[升级预检、独立安装与回滚](docs/upgrade.md)，并包含 0.6.1 的[版本提醒、实例检查和开发隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.0。
+> **开发版 0.6.4，尚未发布。** 包含 0.6.3 的抓取与故障恢复改进，以及 0.6.4 的延迟用 Key、提前返回、用量统计与可选共享缓存。保留[升级预检、独立安装与回滚](docs/upgrade.md)，并包含 0.6.1 的[版本提醒、实例检查和开发隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.2。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -67,7 +67,7 @@
 
 这个 MCP 的处理方式是：
 
-1. **匿名优先**。默认并发查询 Keenable、Parallel、AnySearch。匿名通道限流时，`auto` 可按配置切换到同厂商的账号通道。
+1. **匿名优先**。默认并发查询 Keenable、Parallel、AnySearch。`auto` 等匿名结果经过筛选、去重和质量检查后，才会考虑启用账号。
 2. **判断够不够**。先按站点、发布日期过滤，再折叠近似重复。用留下的结果统计相关页面、有效证据、多渠道命中同页及官方域名匹配情况。
 3. **不够再补查**。如已配置 TinyFish，默认先单独查它，重新检查覆盖度，足够就停止。仍不足时按地域优先级补足目标家数，TinyFish 有效结果计入默认的 3 家。失败或全部被筛掉时会尝试后续厂商。
 4. **合并证据**。同一网址的多份摘要、日期、来源都保留，标明每条信息的出处。
@@ -88,14 +88,14 @@
 首次安装可直接使用 GitHub 上的固定版本标签。
 
 ```bash
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'
 uv tool update-shell
 ```
 
 > **Windows / 新装 `uv` 防坑提示**：首次用 `uv tool install` 安装工具时，末尾常提示 `` `C:\Users\...\.local\bin` is not on your PATH ``，此时直接在当前窗口运行 `aggregate-search` 会报“无法将‘aggregate-search’项识别为 cmdlet…”。执行一次上面的 `uv tool update-shell`，然后**关掉并重新打开终端窗口**（已打开的旧窗口和桌面客户端不会自动刷新 `PATH`），再验证版本：
 
 ```bash
-aggregate-search --version          # 显示 aggregate-search 0.6.0
+aggregate-search --version          # 显示 aggregate-search 0.6.2
 ```
 
 如果还需要本地开发，请使用独立的项目虚拟环境，避免将全局工具链接到正在编辑的目录。按[开发与生产隔离指南](docs/development.md)初始化开发副本。
@@ -137,7 +137,7 @@ aggregate-search search "MCP 是什么" --mode free  # 真实匿名搜索
 |---|---|
 | 更新到当前目录的源码版 | `uv tool install --force --reinstall .` |
 | 保持本地可编辑安装 | `uv tool install --force --reinstall --editable .` |
-| 升级到 v0.6.0 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0'` |
+| 升级到 v0.6.2 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'` |
 
 升级后用 `aggregate-search fetch-batch --help` 确认命令存在，再重连客户端。若已是可编辑安装且依赖没有变化，只需重连。如需额外的 token 计数依赖，参见[使用指南](docs/usage-guide.md)。
 
@@ -213,14 +213,14 @@ where.exe aggregate-search # Windows PowerShell/CMD，例如 C:\Users\你\.local
 which aggregate-search     # macOS / Linux，例如 /Users/你/.local/bin/aggregate-search
 ```
 
-### 用 uvx 临时启动 v0.6.0
+### 用 uvx 临时启动 v0.6.2
 
 ```json
 {
   "mcpServers": {
     "aggregate-search": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.0", "aggregate-search"]
+      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2", "aggregate-search"]
     }
   }
 }
@@ -283,7 +283,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 | 模式 | 做什么 | 会不会用账号 key |
 |---|---|---|
-| `auto`（默认） | 先匿名，证据不足时默认先试 TinyFish，再按需补足目标 3 家 | 点名已配 Key 的厂商、匿名限流回退和补搜都可能使用账号 |
+| `auto`（默认） | 先匿名，证据不足时可补查已启用的匿名源，再按需进行限流重试、TinyFish 及地域补搜 | 点名已配 Key 的厂商、匿名限流回退和补搜都可能使用账号 |
 | `free` | 本次搜索只走匿名通道，即使点名厂商也不带 key | **不会** |
 | `escalate` | 跳过初次匿名阶段，补查尚未查询的厂商（默认 3 家），并合并同一问题的近期结果 | 可能 |
 | `all` | 查所有已启用的厂商 | 可能，通常最费额度 |
@@ -306,7 +306,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 - `escalate` 不能和 `providers` 同时传（它自己挑还没查过的厂商）
 - 同一进程内，问题和筛选条件都相同的 `escalate` 会排队，避免重复补同一批厂商；筛选条件不同则可并行
 
-想让 AI 决定要不要补搜，可把 `AUTO_ESCALATE_MAX=0`；这不会禁用 `ANON_KEY_FALLBACK`，也不能代替服务端硬锁。
+开发版中，`AUTO_ESCALATE_MAX=0` 关闭默认 `auto` 的自动补搜和同厂商账号重试。点名、`all` 和手动补搜遵循各自策略。全局匿名请使用 `SEARCH_NO_ACCOUNT_KEYS=true`。
 
 ### 国内 / 国际顺序
 
@@ -395,7 +395,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 - **分段续读与缓存边界**：单页展示上限 `FETCH_MAX_CHARS=20000`，单文档缓存及上游抓取上限 `FETCH_CACHE_MAX_CHARS=100000`（两项均支持热加载）。位置按缓存中已脱敏文本的 Python 字符计数（中英文一致），输出给出半开区间 `[start, end)` 和下一页 `start_index`。缓存最多保留 64 篇 / 总正文 400 万字符，默认有效期 `300` 秒；**只有命中仍在有效期内且满足当前账号策略的缓存时，翻页才不发额外 HTTP 请求**（过期、淘汰或配置变化后重新抓取，原文位置可能变化）。
 - **聚焦定位（`focus`）**：支持中文词汇、英文词与纯数字/版本号（如 `0.5.3`、`429`）。定位时保留 `start_index` 之前的 Markdown 章节标题上下文，超长段落按 80 字符重叠切分并去重合并，围绕命中关键词保留上下文，且跨边界按全文完整数字校验（不会把 `1429` 拆成 `429`）。未命中时退回从 `start_index` 起顺序输出。
-- **GitHub 仓库首页直取**：抓取标准 HTTPS 仓库首页（如 `https://github.com/owner/repo` 或 `.git` 结尾）且未指定 `provider` 时，优先从 `raw.githubusercontent.com` 的 `HEAD` 分支匿名直取 README（依次尝试 `README.md`、`readme.md`、`README.rst`、`README`、`README.MD`），不调用 GitHub REST API、拒绝重定向、下载上限 `2 MB`（其余后端解码响应上限 `8 MB`），保留原始 `github.com` 引用。Issue、PR、Release、具体文件与目录链接仍按原目标抓取。
+- **GitHub 仓库首页直取**：抓取标准 HTTPS 仓库首页（如 `https://github.com/owner/repo` 或 `.git` 结尾）且未指定 `provider` 时，优先从 `raw.githubusercontent.com` 的 `HEAD` 分支匿名直取 README（依次尝试 `README.md`、`readme.md`、`README.rst`、`README`、`README.MD`），保留原始链接。开发版也支持公开 Raw 文件、`/blob/` 及 `#L2-L8` 行号片段，使用匿名 GitHub API 读取公开 Issue 与 Release 正文。直取限制为 2 MB，不跟随重定向。无法直取时仍会尝试普通抓取后端。行号链接回退时会提示范围未核实，不缓存该回退结果。
 - **匿名优先回退链**：
 
 1. `WEB_FETCH_PROVIDER` 指定的后端（如果你设置了）
@@ -421,7 +421,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 同一 MCP 进程内，单页和批次共享最新缓存。匿名请求不会读取账号抓取的原文。普通单页可以复用匿名批次刚刚获取的原文。若缓存失效或配置发生变化，单页会按当前策略重新抓取，之前的 `free_only=true` 只约束那一批。
 
-默认最多 3 个并发，排队也计入同一个 `TOTAL_TIMEOUT`。整批默认最多预占 2 次账号调用，指定后端和换 Key 重试都占用该上限。实际扣费依厂商规则而定。只想匿名时传 `free_only=true`。服务端禁 Key 和默认 `free` 模式始终有效。
+开发版按主机分配抓取名额，优先让尚未开始的网站获得机会。默认从最多 3 个并发开始，上限 5 个，同一主机最多 2 个。排队计入 `TOTAL_TIMEOUT`，按待抓取页数给下一轮和备用后端预留时间。整批默认最多预占 2 次账号调用，指定后端和换 Key 重试都占用该上限。实际扣费依厂商规则而定。只想匿名时传 `free_only=true`。服务端禁 Key 和默认 `free` 模式始终有效。
 
 ### `web_status` — 看状态
 
@@ -432,7 +432,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 {"usage_days": 7}
 ```
 
-查看配置位置、Key 池、冷却和网络暂停、搜索与抓取策略、Exa 类型、账号限额及响应预算。`usage_days` 可附带近期统计和查询片段。可用数来自本地记录，不能确认上游余额或鉴权状态。CLI 的 `status` 读取新进程的配置，无法显示另一个进程的匿名冷却和网络暂停。
+查看配置位置、Key 池、冷却和网络暂停、搜索与抓取策略、Exa 类型、账号限额及响应预算。`usage_days` 可附带近期统计。0.6.4 默认隐藏历史查询片段，只有 `USAGE_LOG_DETAILS=true` 时才显示。可用数来自本地记录，不能确认上游余额或鉴权状态。CLI 的 `status` 读取新进程的配置，无法显示另一个进程的匿名冷却和网络暂停。
 
 ---
 
@@ -455,9 +455,12 @@ MONTHLY_LIMITS=volcengine:450
 
 ### 本地使用记录
 
-每次搜索和抓取会在配置目录的 `usage.jsonl` 里记一行：问了什么、什么模式、调了哪几家、各家耗时和条数、有没有用 key。**只存在本机，不含任何 key**；抓取的网址只记到路径，`?` 后面的参数不落盘。
+0.6.4 的 `usage.jsonl` 默认只记录统计信息，省略查询词、网址和原始错误信息。批量请求逐页记录，并额外写入一条批次汇总。历史文件保持原样。
 
 ```bash
+aggregate-search usage 7 --clients --batches
+aggregate-search usage 7 --providers --failures
+aggregate-search usage 7 --json
 aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平均耗时、动用 key 的比例
 ```
 
@@ -491,7 +494,7 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 | `aggregate-search fetch URL [后端] [--start-index N] [--focus 关键词]` | 抓网页正文，支持按字符位置续读与关键词聚焦（`--start-index` 为负数时退出码为 `2`） |
 | `aggregate-search fetch-batch URL1 URL2 [--provider 后端] [--focus 关键词] [--free-only]` | 并行读多页，逐项返回结果 |
 | `aggregate-search check [关键词]` | 发送真实请求逐家诊断；带 key 的请求会计入用量，开启 `SEARCH_NO_ACCOUNT_KEYS=true` 后只测匿名通道 |
-| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天 |
+| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天。0.6.4 支持 `--clients`、`--providers`、`--batches`、`--failures` 和 `--json` |
 | `aggregate-search selftest` | 离线自测，不联网，不读也不改你的配置 |
 
 例如，搜索最近 30 天的指定站点（`--domains` 用逗号隔开），或聚焦抓取某个仓库：
@@ -567,7 +570,7 @@ Perplexity 默认**不参与自动补搜**（它每次搜索是一次大模型�
 | `SEARCH_NO_ACCOUNT_KEYS` | `false` | `true` = 服务端硬锁：搜索、抓取和 `check` 只允许匿名，工具参数不可覆盖 |
 | `AUTO_ESCALATE_MAX` | `3` | `auto` 覆盖不足时自动补几家；`0` = 不自动补 |
 | `ESCALATE_COUNT` | `3` | `escalate` 每次补几家 |
-| `ANON_KEY_FALLBACK` | `true` | `auto` 的匿名通道被限流时可改用同厂商的 key；硬锁开启时不回退 |
+| `ANON_KEY_FALLBACK` | `true` | 0.6.4 的普通 `auto` 在证据不足且允许补搜时才考虑受限厂商的账号。硬锁开启时不回退 |
 | `FREE_PROVIDERS` | `keenable,parallel,anysearch` | 第一阶段的厂商 |
 | `PAID_PROVIDERS` | TinyFish、Exa、Tavily、Querit、百度、火山等 | 通用补搜顺序。没写进来但配了 key 的自动排最后 |
 | `EXA_SEARCH_TYPE` | `auto` | 可改为 `lite`。Lite 基于索引和缓存，价格较低，查最新页面时可逐次切回 `auto` |
@@ -596,7 +599,13 @@ Perplexity 默认**不参与自动补搜**（它每次搜索是一次大模型�
 | `WEB_FETCH_PROVIDER` | 空 | 想固定先用某个后端就写这里，可写多个 |
 | `FETCH_MIN_CHARS` | `200` | 正文短于这个长度就换一家复核（只复核一次）；`0` 关闭 |
 | `FETCH_KEYED_FALLBACKS` | `2` | 免费后端都失败后，最多再试几个带 key 的后端 |
-| `FETCH_BATCH_CONCURRENCY` | `3` | 同一批最多并行 1 到 8 页 |
+| `FETCH_BATCH_CONCURRENCY` | `5` | 自适应并发上限，范围 1 到 8 |
+| `FETCH_HOST_LIMIT` | `2` | 同批同一主机并发上限 |
+| `FETCH_ATTEMPT_TIMEOUT` | `10` | 单次抓取后端时限，单位秒 |
+| `EARLY_RETURN_MS` | `650` | 简单查询至少两家给出充分证据后再等待的毫秒数。0 禁用 |
+| `SHARED_CACHE` | `false` | 允许同一配置目录的进程在 SQLite 共享部分匿名结果，详见[使用指南](docs/usage-guide.md) |
+| `SEARCH_CACHE_TTL` | `60` | 匿名共享搜索缓存秒数，0 禁用 |
+| `USAGE_LOG_DETAILS` | `false` | 显式开启才记录脱敏后的查询、网址路径和错误详情 |
 | `FETCH_BATCH_KEYED_LIMIT` | `2` | 整批最多预占的账号次数，设为 0 则只走匿名 |
 | `FETCH_CACHE_TTL` | `300` | 抓取缓存有效期（秒）；`0` = 不缓存 |
 | `FETCH_MAX_CHARS` | `20000` | 单次原文展示上限（热加载） |
@@ -766,6 +775,8 @@ aggregate_search/
   health.py         搜索和抓取分别累计网络故障，暂停与恢复探测
   runtime_info.py   比较进程启动快照、磁盘源码和安装元数据
   instances.py      登记服务生命周期，核对进程身份并清理失效记录
+  batching.py       按站点和剩余预算分配抓取并发
+  shared.py         合并重复请求与可选的跨进程匿名缓存
   upgrade.py        可选的版本预检、并排安装、切换与回滚
   budget.py         完整响应的 UTF-8 字节和可选 token 预算
   reading.py        长文分段/聚焦阅读与 GitHub 仓库 README 直取
@@ -853,7 +864,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.1 和 0.6.2 的变化、升级说明及历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.3 和 0.6.4 的变化、升级说明及历史版本。
 
 ## 许可
 
