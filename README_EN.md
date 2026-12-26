@@ -11,12 +11,12 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
-**The development version is 0.6.4.** It includes the 0.6.1 version checks, local instance discovery and isolated development profiles, plus opt-in side-by-side upgrades and rollback. The Git installation below uses the published v0.6.2 tag. The default transport is still stdio.
+**The development version is 0.6.5.** It includes the 0.6.1 version checks, local instance discovery and isolated development profiles, plus opt-in side-by-side upgrades and rollback. The Git installation below uses the published v0.6.4 tag. The default transport is still stdio.
 
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.2** from its Git tag.
+Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.4** from its Git tag.
 
 ```sh
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4'
 ```
 
 For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. Version 0.6.1 adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
@@ -25,7 +25,7 @@ From 0.6.1, use `aggregate-search instances --json` to check registered services
 
 With a separate, unmarked 0.6.2 installation and uv, use `aggregate-search managed check 0.6.0` to inspect a published wheel. `managed upgrade VERSION` verifies the digest, installs into a fresh environment and runs offline tests before switching. Only clients explicitly configured with `managed run` (stdio) follow this selection after reconnecting. Use `managed status` to see both versions and `managed rollback` to revalidate and switch back. The first install has no rollback target. Settings, usage data and existing installs stay in place. For a version without a GitHub Release, pass `--wheel PATH --sha256 HEX` from a trusted build. See the [upgrade guide](docs/upgrade.md).
 
-Version 0.6.2 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.2` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
+Version 0.6.4 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.4` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 
 To replace an existing uv tool, stop its MCP processes first, especially on Windows. Add `--force --reinstall` after `uv tool install` in the chosen command. Keep the existing client entry, configuration and quota database. A client running a pinned `uvx` command will continue using that build until you change the entry.
 
@@ -129,6 +129,16 @@ aggregate-search fetch-batch 'https://docs.python.org/3/library/asyncio.html' 'h
 - For **GitHub repository homepages** over HTTPS (including a trailing `.git`), the server first tries the README from `raw.githubusercontent.com` at `HEAD` unless you specify a backend. Public raw files and blob links can be read directly with line anchors. Public issues and releases use the anonymous GitHub API. The original citation is retained and direct reads reject redirects. A failed direct read can fall back to the usual fetch chain. For line links the server flags an unverified fallback and leaves it out of both caches.
 - On **long pages**, use `focus` to find relevant passages, including numbers and versions. For sequential reading, omit `focus` and pass the returned character offset as `start_index` or `--start-index`. A compatible in-process cache hit avoids another HTTP request. Defaults are 300 seconds, 64 documents, 100,000 characters per document and 4 million characters in total.
 - For **batch reads**, pass 1–8 URLs in the `urls` list to `web_fetch_batch`. The server reads each distinct URL once and reports results in input order. `provider` and `focus` apply to all pages. By default a batch starts with up to 3 requests and adjusts to a maximum of 5 (2 per host). Pages share a deadline, with time reserved for queued hosts. The default limit of 2 account reservations covers explicit backends and retries. A tighter limit takes effect for new reservations as soon as the server reloads it. Set `FETCH_BATCH_CONCURRENCY` (1–8) and `FETCH_BATCH_KEYED_LIMIT` to adjust them. A limit of 0 or `free_only=true` forces anonymous reads. Continue individual pages with `web_fetch`.
+
+### GitHub recovery in 0.6.5
+
+For public files the server tries Raw first. A temporary gateway error can trigger one bounded retry. A backend connection limit skips the retry and goes straight to the anonymous GitHub Contents or README endpoint. File reads retain the requested revision and line anchors. Explicit backend selections bypass this flow. A confirmed binary, oversized file or empty line range stops the read.
+
+The default rolling limit is 40 anonymous REST reservations per hour per configuration directory. When upstream allowance is unknown, one request goes first across processes. The server reserves 10 requests and caps rescue calls at 3 per batch. Issue and Release reads use the same hourly budget. A shared IP may have other users, so the estimate can differ from GitHub's current allowance.
+
+For nested paths, Contents recovery is limited to HEAD, main, master, version-like tags and full commit hashes. Other refs can be ambiguous when branch names contain slashes. Raw still receives the full path. For reproducible line citations use a full commit hash. Compact excerpts retain the warning whenever a fallback cannot verify line numbers.
+
+Different line ranges reuse the verified file. Default lifetimes are 10 minutes for branches, 1 hour for version tags, 24 hours for full commit hashes and 5 minutes for Issue and Release pages. Cross-process content reuse requires `SHARED_CACHE=true`. Use `aggregate-search usage 7 --github --json` to inspect diagnostics locally without querying GitHub.
 
 ## Usage and privacy in 0.6.4
 

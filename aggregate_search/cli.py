@@ -373,6 +373,7 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
     p = sub.add_parser("usage", help="查看本地使用记录汇总")
     p.add_argument("days", nargs="?", type=int, default=7, help="统计最近几天，默认 7")
     for name, label in (("clients", "客户端"), ("providers", "厂商"), ("batches", "批次"),
+                        ("github", "GitHub 直取、重试与匿名 API 额度"),
                         ("failures", "失败及跳过原因")):
         p.add_argument("--" + name, dest="sections", action="append_const", const=name, help="查看" + label)
     p.add_argument("--json", action="store_true", help="仅输出汇总统计，不显示查询与网址")

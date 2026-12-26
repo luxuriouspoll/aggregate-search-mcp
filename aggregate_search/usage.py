@@ -126,6 +126,16 @@ def batch_item(identifier, queue_ms):
 
 
 def _reason(call):
+    if call.get("p") == "github":
+        code = call.get("code")
+        if code in ("cooldown", "api_cooling"):
+            return "paused"
+        if code in ("hour_limit", "batch_limit", "reserve", "ledger_error"):
+            return "quota"
+        if code in ("max_conn", "network"):
+            return "network"
+        if code == "rate_limit":
+            return "rate_limit"
     text = str(call.get("err", "")).lower()
     for category, patterns in (
         ("paused", ("暂停", "探测中")), ("rate_limit", ("429", "限流", "rate limit")),
@@ -313,11 +323,54 @@ def _metric(value) -> int | float | None:
     return value if type(value) in (int, float) and 0 <= value < (1 << 63) else None
 
 
+def _github_metrics(stats, event):
+    calls = [item for item in event.get("attempts") or [] if isinstance(item, dict) and item.get("p") == "github"]
+    if not calls and event.get("backend") != "github":
+        return
+    stats["pages"] += 1
+    if event.get("cache_hit"):
+        stats["cache_hits"] += 1
+    if event.get("backend") == "github":
+        stats["direct_pages"] += 1
+    elif event.get("backend"):
+        stats["fallback_ok"] += 1
+    else:
+        stats["failed_pages"] += 1
+    if any(isinstance(item, dict) and item.get("p") != "github" and item.get("sent", True)
+           for item in event.get("attempts") or []):
+        stats["fallback_pages"] += 1
+    for item in calls:
+        if item.get("merged"):
+            stats["joined_failures"] += 1
+            continue
+        channel = item.get("channel")
+        if channel not in ("raw", "contents", "metadata"):
+            channel = "other"
+        if item.get("sent") is False:
+            stats["skipped"] += 1
+        else:
+            stats[channel + "_requests"] += 1
+            stats[channel + "_ok"] += int(item.get("ok") is True)
+        if item.get("retry"):
+            stats["retries"] += 1
+        status = item.get("status")
+        if type(status) is int and 300 <= status <= 599:
+            stats[f"http_{status}"] += 1
+        reason = item.get("code")
+        if reason in ("max_conn", "cooldown", "timeout", "network", "oversize", "binary", "empty",
+                      "invalid_text", "hour_limit", "batch_limit", "ledger_error", "reserve",
+                      "api_cooling", "range_empty", "ambiguous_ref", "deadline"):
+            # "reserve" in the ledger snapshot is a configured floor, not an event count.
+            stats["reserve_skips" if reason == "reserve" else reason] += 1
+
+
 def report(days=7):
     """Aggregate only. Never return historical previews, raw error messages or addresses."""
     from .providers import REGISTRY
     clients, providers = defaultdict(Counter), defaultdict(Counter)
     failures, batches, totals = Counter(), Counter(), Counter()
+    from . import github_budget
+    github = Counter()
     for event in read_events(days):
         client = event.get("client")
         client = client if client in (*_CLIENTS, "cli", "other") else "unknown"
@@ -333,6 +386,8 @@ def report(days=7):
         if tool not in ("web_search", "web_fetch"):
             continue
         kind = "searches" if tool == "web_search" else "pages"
+        if tool == "web_fetch" and isinstance(event.get("attempts", []), list):
+            _github_metrics(github, event)
         row[kind] += 1
         totals[kind] += 1
         if event.get("cache_hit"):
@@ -356,7 +411,7 @@ def report(days=7):
         for call in calls if isinstance(calls, list) else []:
             if not isinstance(call, dict):
                 continue
-            if call.get("cached"):
+            if call.get("cached") or call.get("merged"):
                 continue
             name = call.get("p")
             if not isinstance(name, str) or name not in REGISTRY and name != "github":
@@ -382,15 +437,49 @@ def report(days=7):
             stats["ms"] += _metric(call.get("ms")) or 0
             row["keys"] += keys
             totals["keys"] += keys
+    for channel in ("raw", "contents", "metadata"):
+        if github[channel + "_requests"]:
+            github[channel + "_success_pct"] = round(
+                100 * github[channel + "_ok"] / github[channel + "_requests"], 1)
+    if github["pages"]:
+        github["cache_hit_pct"] = round(100 * github["cache_hits"] / github["pages"], 1)
     return {"days": max(days, 1), "totals": dict(totals), "clients": dict(clients),
+            "github": {**github, **github_budget.snapshot()},
             "providers": dict(providers), "batches": dict(batches), "failures": dict(failures)}
 
 
 def format_report(data, sections):
     lines = [f"近 {data['days']} 天 · 抓取按网址计数，失败分类包含已回退和跳过的尝试"]
-    labels = {"clients": "客户端", "providers": "厂商", "failures": "失败与跳过", "batches": "批次"}
+    labels = {"clients": "客户端", "providers": "厂商", "failures": "失败与跳过", "batches": "批次",
+              "github": "GitHub 直取与匿名 API（额度为当前估计）"}
     for key in sections:
         lines.append(f"\n[{labels[key]}]")
+        if key == "github":
+            g = data[key]
+            for channel, label in (("raw", "Raw"), ("contents", "Contents / README 补救"),
+                                   ("metadata", "Issue / Release")):
+                ratio = g.get(channel + "_success_pct")
+                if ratio is None:
+                    lines.append(f"{label} 暂无请求")
+                else:
+                    lines.append(f"{label} 成功 {g[channel+'_ok']}/{g[channel+'_requests']}（{ratio}%）")
+            remaining = g["remaining"] if g["remaining"] is not None else "未知"
+            lines.append(f"缓存命中 {g.get('cache_hits', 0)}/{g.get('pages', 0)} 页"
+                         f"（{g.get('cache_hit_pct', 0)}%），重试 {g.get('retries', 0)}，"
+                         f"第三方回退 {g.get('fallback_pages', 0)}，最终失败 {g.get('failed_pages', 0)}")
+            used = g["used_hour"] if g["used_hour"] is not None else "不可用"
+            lines.append(f"最近一小时本地预占 {used}/{g['hourly_limit']}，"
+                         f"上游剩余估计 {remaining}，预留 {g['reserve']}，暂停 {g['pause_seconds']} 秒")
+            if g.get("reserve_skips"):
+                lines.append(f"因预留额度跳过 {g['reserve_skips']} 次")
+            if g["reset_at"]:
+                lines.append(f"上游窗口重置时间 {datetime.fromtimestamp(g['reset_at']).astimezone().isoformat()}")
+            for name, count in sorted(g.items()):
+                if name not in ("used_hour", "hourly_limit", "remaining", "reserve", "reset_at", "pause_seconds",
+                                "pages", "direct_pages", "fallback_pages", "fallback_ok", "failed_pages",
+                                "cache_hits", "retries", "reserve_skips") and not name.endswith(("_requests", "_ok", "_pct")):
+                    lines.append(f"{name}  {count}")
+            continue
         for name, values in sorted(data[key].items()):
             if isinstance(values, dict):
                 values = "  ".join(f"{k}={v}" for k, v in values.items())

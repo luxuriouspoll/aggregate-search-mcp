@@ -22,6 +22,7 @@ import locale
 import math
 import os
 import re
+import stat
 import sys
 import threading
 from collections.abc import Mapping
@@ -130,6 +131,31 @@ def file_exists(path: Path) -> bool:
         return False
 
 
+def require_private_file(path: Path) -> None:
+    """Validate file type and link count from the same metadata snapshot."""
+    try:
+        info = path.lstat()
+        if info.st_nlink == 0 and path.name.endswith(("-journal", "-wal", "-shm")):
+            # SQLite may already have unlinked the file. Only accept disappearance
+            # or a newly validated ordinary file, never a persistent zero-link path.
+            info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        raise OSError("配置和状态必须使用独立的普通文件")
+
+
+def checked_database(name: str) -> Path:
+    """Reject linked databases and sidecars without re-statting transient files."""
+    if CONFIG_DIR.resolve() != CONFIG_DIR:
+        raise OSError("数据库目录不能指向其它位置")
+    path = CONFIG_DIR / name
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        require_private_file(path.with_name(name + suffix))
+    return path
+
+
 def _check_dev_paths() -> None:
     if not DEVELOPMENT:
         return
@@ -137,13 +163,7 @@ def _check_dev_paths() -> None:
         raise RuntimeError("开发目录不能指向其它位置")
     for name in (".env", "keys.json", "state.db", "state.db-wal", "state.db-shm",
                  "state.db-journal", "usage.jsonl", "key-state.json", "usage-counters.json"):
-        path = CONFIG_DIR / name
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if info.st_nlink != 1 or path.is_symlink() or path.resolve() != path or not path.is_file():
-            raise RuntimeError("开发环境的配置和状态必须使用独立的普通文件")
+        require_private_file(CONFIG_DIR / name)
 
 
 def ensure_home() -> None:
@@ -526,6 +546,12 @@ class RuntimeSettings:
     FETCH_PREFERRED: tuple[str, ...]
     FETCH_MIN_CHARS: int
     FETCH_CACHE_TTL: int
+    GITHUB_API_HOURLY_LIMIT: int
+    GITHUB_API_RESERVE: int
+    GITHUB_BATCH_RESCUES: int
+    GITHUB_BRANCH_TTL: int
+    GITHUB_TAG_TTL: int
+    GITHUB_COMMIT_TTL: int
     FETCH_KEYED_FALLBACKS: int
     SEARCH_MODE: str
     SEARCH_NO_ACCOUNT_KEYS: bool
@@ -636,6 +662,12 @@ def _build_settings(
         FETCH_PREFERRED=tuple(names("WEB_FETCH_PROVIDER")),
         FETCH_MIN_CHARS=number("FETCH_MIN_CHARS", 200, int, minimum=0),
         FETCH_CACHE_TTL=number("FETCH_CACHE_TTL", 300, int, minimum=0),
+        GITHUB_API_HOURLY_LIMIT=number("GITHUB_API_HOURLY_LIMIT", 40, int, minimum=0),
+        GITHUB_API_RESERVE=number("GITHUB_API_RESERVE", 10, int, minimum=0),
+        GITHUB_BATCH_RESCUES=min(8, number("GITHUB_BATCH_RESCUES", 3, int, minimum=0)),
+        GITHUB_BRANCH_TTL=number("GITHUB_BRANCH_TTL", 600, int, minimum=0),
+        GITHUB_TAG_TTL=number("GITHUB_TAG_TTL", 3600, int, minimum=0),
+        GITHUB_COMMIT_TTL=number("GITHUB_COMMIT_TTL", 86400, int, minimum=0),
         FETCH_KEYED_FALLBACKS=number("FETCH_KEYED_FALLBACKS", 2, int, minimum=0),
         SEARCH_MODE=mode,
         SEARCH_NO_ACCOUNT_KEYS=locked,

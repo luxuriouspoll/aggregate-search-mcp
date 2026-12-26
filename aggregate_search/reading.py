@@ -7,10 +7,7 @@ from operator import itemgetter
 import re
 from urllib.parse import urlsplit
 
-import httpx
-
-from . import config
-from .providers.base import FetchResult, _DIGIT_PUNCTUATION, _NUMERIC_TOKEN, numeric_terms, redact
+from .providers.base import FetchResult, _DIGIT_PUNCTUATION, _NUMERIC_TOKEN, numeric_terms
 from .quality import _query_terms
 
 
@@ -213,40 +210,5 @@ async def github_readme(url: str) -> FetchResult | None:
     plan = github_targets(url)
     if not plan:
         return None
-    from .providers import client_for
-    import json
-
-    targets, title, lines, api = plan
-    settings = config.get_settings()
-    async with client_for("github") as client:
-        for target in targets:
-            try:
-                async with client.stream("GET", target, follow_redirects=False,
-                                         timeout=settings.SEARCH_TIMEOUT) as response:
-                    if response.status_code == 404:
-                        continue
-                    if response.status_code != 200:
-                        return None
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        if len(data) + len(chunk) > 2_000_000 or b"\x00" in chunk:
-                            return None
-                        data.extend(chunk)
-                    text = data.decode("utf-8-sig")
-                    if api:
-                        item = json.loads(text)
-                        if not isinstance(item, dict):
-                            return None
-                        title = item.get("title") or item.get("name") or item.get("tag_name")
-                        if not isinstance(title, str) or not isinstance(item.get("body"), str):
-                            return None
-                        text = f"# {title}\n\n{item['body']}"
-                    elif lines:
-                        text = "".join(text.splitlines(keepends=True)[slice(*lines)])
-                    content = redact(text)
-                    if content.strip():
-                        cap = settings.FETCH_CACHE_MAX_CHARS
-                        return FetchResult("github", url, redact(title), content[:cap], "anon", len(content) > cap)
-            except (httpx.HTTPError, ValueError, RecursionError):
-                return None
-    return None
+    from . import github_fetch
+    return await github_fetch.read(url, plan)

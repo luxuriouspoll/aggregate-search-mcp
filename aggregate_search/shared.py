@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import fields
 from hashlib import sha256
 import json
 import os
 import re
 import sqlite3
+from threading import Lock
 import time
 import uuid
 
 from . import config, __version__
 
 _INFLIGHT = {}
+_WRITERS = {"shared-cache.sqlite3": Lock(), "github-budget.sqlite3": Lock()}
 _MAX_PAYLOAD = 512_000
 _SENSITIVE = re.compile(r"(?:[?&#]|\\u0026)(?:access_token|token|signature|sig|api[_-]?key|"
                         r"x-amz-signature|x-goog-signature|auth|password)=", re.I)
@@ -36,7 +38,9 @@ def identity(kind, *args):
     # Include routing, hard lock and config revision. Only the digest reaches SQLite.
     values = [(f.name, sorted(v) if isinstance(v, frozenset) else v)
               for f in fields(s) for v in (getattr(s, f.name),)]
-    if kind == "page" and (s.SEARCH_MODE == "free" or config.force_anonymous()):
+    # GitHub direct reads are always anonymous, including REST. The regular page
+    # cache still distinguishes modes when a keyed request would be possible.
+    if kind == "github" or (kind == "page" and (s.SEARCH_MODE == "free" or config.force_anonymous())):
         values = [(name, val) for name, val in values if name != "SEARCH_MODE"]
     proxies = ()
     if s.USE_SYSTEM_PROXY:
@@ -69,28 +73,33 @@ async def once(key, work, deadline):
             future.set_result((False, None))
 
 
-def _transaction(key, owner, lease, value=None, publish=False, invalid=None):
-    """Short transactions only. Never hold a DB lock across HTTP or an await."""
-    config.ensure_home()
-    path = config.CONFIG_DIR / "shared-cache.sqlite3"
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        candidate = path.with_name(path.name + suffix)
-        try:
-            info = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        if candidate.is_symlink() or not candidate.is_file() or info.st_nlink != 1:
-            raise OSError("unsafe cache path")
-    if not path.exists():
+@contextmanager
+def database_writer(name, timeout):
+    """Queue local workers before opening SQLite. Other processes use SQLite locking."""
+    lock = _WRITERS[name]
+    end = time.monotonic() + timeout
+    if not lock.acquire(timeout=timeout):
+        raise sqlite3.OperationalError("local database writer busy")
+    try:
+        config.ensure_home()
+        path = config.checked_database(name)
         try:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except FileExistsError:
             pass
-    with closing(sqlite3.connect(path, timeout=.2)) as db, db:
-        db.execute("PRAGMA trusted_schema=OFF")
+        with closing(sqlite3.connect(path, timeout=max(0, end - time.monotonic()))) as db, db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+    finally:
+        lock.release()
+
+
+def _transaction(key, owner, lease, value=None, publish=False, invalid=None):
+    """Short transactions only. Never hold a DB lock across HTTP or an await."""
+    with database_writer("shared-cache.sqlite3", .2) as db:
         db.execute("CREATE TABLE IF NOT EXISTS entries "
                    "(id TEXT PRIMARY KEY, owner TEXT, expires REAL, payload TEXT)")
-        db.execute("BEGIN IMMEDIATE")
         now = time.time()
         db.execute("DELETE FROM entries WHERE expires<=?", (now,))
         if publish:

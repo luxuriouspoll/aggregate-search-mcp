@@ -1,18 +1,40 @@
 # aggregate-search 使用指南
 
-> 本页常规安装示例使用已发布的 v0.6.2，开发版功能仅在 0.6.4 源码中可用。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
+> 本页常规安装示例使用已发布的 v0.6.4。下方 GitHub 补救与专用统计功能需要 0.6.5 开发版。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
 
 第一次使用可从下方安装开始。已用旧版的用户可以保留 MCP 注册项、配置和本地用量记录，直接更新程序。完整参数见 [项目介绍](../README.md)。
 
-本指南涵盖 **v0.6.2** 及 0.6.4 开发版，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+本指南涵盖 **v0.6.4** 及 0.6.5 开发版，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
 
-## 0.6.4 开发版的使用与验证
+## 0.6.5 开发版的 GitHub 直取与诊断
+
+不指定 `provider` 时，公开仓库首页、文件和代码行优先尝试 GitHub Raw。未要求等待的 502、503、504 最多短暂退避重试一次。遇到 `Backend.max_conn reached` 会跳过原地址重试并短暂暂停 Raw。读取超时或临时故障持续时，在剩余时限内尝试 [GitHub 官方 Contents / README API](https://docs.github.com/en/rest/repos/contents)。失败后仍可按原有策略回退到其他抓取厂商。直取确认超过 2 MB、二进制或所选范围为空时，停止并说明原因。普通文件的 404 不会在原地址反复请求，仓库首页可继续尝试其他常见 README 文件名。
+
+只有受支持的公开 HTTPS 链接走这条直取路径。直取不附带 GitHub Token，不更改代理，不跟随重定向。要让普通抓取后端也只走匿名，请给批次传 `free_only=true`，或使用服务端硬锁。
+
+**分支名与行号**。Raw 读取保留完整路径。Contents API 需要把引用名与文件路径分开，带斜杠的分支名可能和子目录混淆。对多段路径，开发版只对 `HEAD`、`main`、`master`、版本号形式的标签或完整提交号尝试 Contents 补救。其他多段路径会跳过这一步，报告中可查看 `ambiguous_ref`。精确引用推荐使用完整的 40 位提交号。行号按源文件换行计算，超过文件末尾会标明实际行数。普通后端回退时，即使响应预算很小，也会在返回摘录时保留行号未核实提示。
+
+```powershell
+aggregate-search fetch-batch --free-only 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.4/aggregate_search/__init__.py#L1-L3' 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.4/aggregate_search/__init__.py#L7'
+aggregate-search usage 7 --github
+aggregate-search usage 7 --github --json
+```
+
+**文件缓存**。在同一配置和版本下，Raw 和 Blob 同一文件的不同代码行可以复用已脱敏的完整原文，再按请求的行号截取。普通分支和仓库首页默认 600 秒，显式 `refs/tags` 或形如 `v1.2.3` 的引用默认 3600 秒，40 位提交号默认 86400 秒。版本标签根据链接形式识别，未额外请求 GitHub 查询引用类型。Issue 和 Release 沿用 `FETCH_CACHE_TTL`，默认 300 秒。将其设为 0 可关闭所有网页缓存。跨进程原文复用须另开 `SHARED_CACHE=true`，超过共享库单条大小限制的内容只在内存复用。行号直取失败时，普通后端返回的内容不会写入行号缓存。
+
+**额度保护**。同一配置目录用 `github-budget.sqlite3` 记录匿名 REST 请求的预占时间与上游额度，不保存网址和源码。每次发送前通过 SQLite 事务预占，默认滚动一小时上限 40 次，失败也占用。所有 Issue、Release、Contents 和 README API 请求共用这一上限，Raw 不计入。上游已知剩余不超过 10 次时停止预占，遇到限流遵循 Retry-After 或重置时间，额度库不可用时跳过 REST。单批最多 3 次补救，不包括直接请求的 Issue / Release。可在配置模板中调整 `GITHUB_API_HOURLY_LIMIT`、`GITHUB_API_RESERVE` 和 `GITHUB_BATCH_RESCUES`。
+
+当上游余量未知时，多个进程先共用一次探测机会。首个正常业务请求取得余量后，其余请求按最新额度决定是否发送，无需额外查询额度。排队等待期间会复查取消、超时和新限额。已预占并开始发送的请求，即使被取消也保留计数。并发读取同一文件时，二进制和超限等停止原因也会传递给等待者，避免额外的第三方抓取。
+
+**查看报告**。统计周期适用于成功率、缓存、错误和回退次数。额度字段展示当前滚动窗口，不受报告天数影响。`reserve` 是配置的预留次数，`reserve_skips` 记录统计期内因达到预留线而跳过的次数。`remaining` 来自上次响应头与随后本地预占，未取得有效响应头时显示未知。报告本身不会联网。共享出口还可能有其他使用者，无法保证实时余量。[GitHub 限流说明](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。关闭日志后仍会记账。历史版本没有记录状态码时，无法补全旧数据。
+
+## 0.6.4 的使用与验证
 
 **匿名优先与提速**。普通 `auto` 查询先检查去重、筛选后的证据。如果启用了 `ENABLE_KEYLESS` 或自建 SearXNG，可先匿名补充。覆盖仍不足时才按策略重试有账号的限流来源，重试计入补搜目标。简单查询有至少两个渠道提供足够证据后再等 `EARLY_RETURN_MS=650` 毫秒，取消未完成的请求。设 0 可关闭。复杂问题、时间或站点筛选、指定厂商、`all` 和手动补搜不走提前返回。取消不代表上游未收到已发出的请求。
 
 **批量抓取**。默认从最多 3 个并发开始，成功时增加、失败或响应慢时收缩，最多 5 个，同主机上限 `FETCH_HOST_LIMIT=2`。优先分配到不同的主机，按剩余轮次给排队的页面保留时间。每页的截止时间同时约束换 Key 重试。运行中重新加载配置后，收紧的批次限额限制后续预占，放宽限额在下一批生效。单个后端默认最多等 `FETCH_ATTEMPT_TIMEOUT=10` 秒，且受搜索超时、当前页面及整批剩余时间约束。抓取读超时按厂商和目标主机隔离，首次暂停最多 15 秒，探测再次失败时按 2 倍、4 倍延长。普通网络故障仍按厂商和操作统计。
 
-**GitHub**。不点名后端即可匿名尝试 README、公开 Raw 文件和标准 Blob 文件。例子是 `https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.2/aggregate_search/__init__.py#L1-L8`。支持 UTF-8 文本，保留缩进。行号直取失败时，普通后端可能返回整页。此时响应会提示范围未核实，结果不会写入行号缓存。公开 Issue、最新 Release 和指定标签的 Release 使用 GitHub 匿名 API，只读取标题和正文。直取使用固定 HTTPS 主机，不跟随跳转。带查询参数、复杂路径、接口受限、内容超限或无法直取时，仍按普通抓取策略处理。只提交适合发给外部服务的公开链接。
+**GitHub**。不点名后端即可匿名尝试 README、公开 Raw 文件和标准 Blob 文件。例子是 `https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.2/aggregate_search/__init__.py#L1-L8`。支持 UTF-8 文本，保留缩进。行号直取失败时，普通后端可能返回整页。此时响应会提示范围未核实，结果不会写入行号缓存。公开 Issue、最新 Release 和指定标签的 Release 使用 GitHub 匿名 API，只读取标题和正文。直取使用固定 HTTPS 主机，不跟随跳转。带查询参数、复杂路径或接口受限时，仍按普通抓取策略处理。只提交适合发给外部服务的公开链接。
 
 **用量与隐私**。在开发虚拟环境中执行以下命令。每次批量请求会记录各个去重后的页面和一个批次汇总，二者通过随机批次号关联。历史记录没有客户端标签时显示 `unknown`。客户端按 MCP 握手中声明的名称分类，只供统计使用，未识别名称归为 `other`。
 
@@ -40,12 +62,12 @@ aggregate-search usage 7 --json
 |---|---|
 | 首次安装本地源码 | `uv tool install .` |
 | 用本地源码更新已有 uv 工具 | `uv tool install --force --reinstall .` |
-| 首次安装 v0.6.2 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'` |
-| 将已有 uv 工具更新到 v0.6.2 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.2'` |
+| 首次安装 v0.6.4 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4'` |
+| 将已有 uv 工具更新到 v0.6.4 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4'` |
 
 首次使用 `uv tool` 时，运行 `uv tool update-shell`，然后**新开终端**，让 `PATH` 生效。若原来用 pipx 或独立虚拟环境管理程序，建议继续用原工具更新，避免多个入口指向不同版本。
 
-在新终端中完成本地检查。标签安装应显示 `0.6.2`，源码安装应与所选提交的版本一致。
+在新终端中完成本地检查。标签安装应显示 `0.6.4`，源码安装应与所选提交的版本一致。
 
 ```powershell
 aggregate-search --version
@@ -100,7 +122,7 @@ aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --f
 
 - 抓取普通 HTTPS GitHub 仓库首页时，不指定 `provider` 会优先从 `raw.githubusercontent.com` 匿名直取默认分支 README，兼容 `.git` 结尾，保留原始仓库链接。若直取失败，会继续尝试常规抓取后端。
 - 用 `web_fetch` 的 `focus` 查英文词、两个字以上的中文词、版本号或数字。返回的 `[start, end)` 是缓存原文中的字符区间。顺序翻页时去掉 `focus`，按上一次返回的下一页位置传 `start_index`，CLI 对应 `--start-index`。
-- 同一进程默认缓存 300 秒，最多 64 篇、每篇 10 万字符、合计 400 万字符。只有网址、指定后端、配置和账号策略兼容且命中有效缓存时才免去重复请求。独立 CLI 默认没有共享的内存缓存。开发版可另行开启 `SHARED_CACHE` 复用符合条件的匿名结果。
+- 同一进程默认缓存 300 秒，最多 64 篇、每篇 10 万字符、合计 400 万字符。只有网址、指定后端、配置和账号策略兼容且命中有效缓存时才免去重复请求。独立 CLI 默认没有共享的内存缓存。可另行开启 `SHARED_CACHE` 复用符合条件的匿名结果。
 
 ### 批量阅读
 
@@ -211,7 +233,7 @@ uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktok
 | 现象 | 建议操作 |
 |---|---|
 | 终端或客户端找不到命令 | 运行 `uv tool update-shell`，重新打开终端和客户端。仍有问题时用 `where.exe aggregate-search` 或 `command -v aggregate-search` 查看实际入口 |
-| 升级后仍显示 0.5.4 | 确认已安装 v0.6.2，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
+| 升级后仍显示 0.5.4 | 确认已安装 v0.6.4，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
 | Windows 报拒绝访问（os error 5） | 先停掉仍占用可执行文件的 MCP 进程，再重跑所选安装命令 |
 | 超时、限流或无结果 | 先查看 `web_status` 中的代理、网络暂停、匿名冷却和本地限额，再用 `--mode free` 单独试查。**`check` 会发出真实请求**，未开硬锁时可能消耗多个账号的额度 |
 | GitHub README 直取超时 | 如已设置 `SEARCH_PROXY`，可在 `PROXY_PROVIDERS` 原有名单中追加 `github`。其他通道默认跟随系统代理 |

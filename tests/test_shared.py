@@ -59,6 +59,28 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(server._fetch_cache_clear)
         server._fetch_cache_clear()
 
+    def test_journal_removed_after_stat_does_not_bypass_cache(self):
+        journal = self.home / "shared-cache.sqlite3-journal"
+        journal.touch()
+        original = Path.lstat
+
+        def during_commit(path):
+            info = original(path)
+            if path == journal:
+                journal.unlink()
+            return info
+
+        with patch.object(Path, "lstat", during_commit):
+            self.assertEqual(shared._transaction("item", "reader", 5), ("owner", None))
+
+    def test_linked_cache_is_still_refused(self):
+        other = self.home / "unrelated"
+        other.touch()
+        os.link(other, self.home / "shared-cache.sqlite3")
+        with self.assertRaises(OSError):
+            shared._transaction("item", "reader", 5)
+        self.assertEqual(other.stat().st_size, 0)
+
     async def test_page_policy_memory_and_profile_disk(self):
         hits = []
 
@@ -154,7 +176,8 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unverified_line_fallback_does_not_mask_direct_retry(self):
         url = "https://github.com/owner/repo/blob/main/app.py#L2-L3"
-        direct = FetchResult("github", url, "app.py", "two\nthree\n", "anon")
+        base = url.partition("#")[0]
+        direct = FetchResult("github", base, "app.py", "one\ntwo\nthree\n", "anon")
         whole = FetchResult("parallel", url, content="whole page " * 40, auth="anon")
         with (config.use_settings(SHARED_CACHE=True, USAGE_LOG=True, SEARCH_MODE="free"),
               patch.object(server, "github_readme", side_effect=[None, direct]) as read,
@@ -165,6 +188,7 @@ class SharedTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(a["p"], a["ok"]) for a in attempts], [("github", False), ("parallel", True)])
             self.assertIn("two\nthree", await server.web_fetch(url))
             self.assertEqual(read.await_count, 2)
+            read.assert_awaited_with(base)
             server._fetch_cache_clear()
             self.assertIn("共享缓存命中", await server.web_fetch(url))
             self.assertNotIn(b"whole page", (self.home / "shared-cache.sqlite3").read_bytes())

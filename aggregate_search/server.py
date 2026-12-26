@@ -30,7 +30,7 @@ from urllib.parse import quote, urlsplit
 from anyio import fail_after
 from mcp.server.fastmcp import FastMCP
 
-from . import __version__, batching, config, health, runtime_info, shared, usage
+from . import __version__, batching, config, github_budget, github_fetch, health, runtime_info, shared, usage
 from .budget import ResponseBudget
 from .config import (
     CONFIG_DIR,
@@ -127,7 +127,7 @@ _FETCH_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
 _FETCH_CACHE_MAX = 64
 
 
-def _fetch_cache_get(key: tuple):
+def _fetch_cache_get(key, ttl=None):
     """取缓存（TTL 内有效）。返回 None 表示没有可用的缓存。"""
     settings = config.get_settings()
     if settings.FETCH_CACHE_TTL <= 0:
@@ -136,14 +136,14 @@ def _fetch_cache_get(key: tuple):
     if not entry:
         return None
     result, at = entry
-    if time.monotonic() - at > settings.FETCH_CACHE_TTL:
+    if time.monotonic() - at > (settings.FETCH_CACHE_TTL if ttl is None else ttl):
         _FETCH_CACHE.pop(key, None)
         return None
     _FETCH_CACHE.move_to_end(key)
     return result
 
 
-def _fetch_cache_put(key: tuple, result) -> None:
+def _fetch_cache_put(key, result) -> None:
     settings = config.get_settings()
     if settings.FETCH_CACHE_TTL <= 0:
         return
@@ -518,12 +518,14 @@ def _markdown_link(label: str, url: str) -> str:
     return f"[{text}]({destination})"
 
 
-def _fetch_evidence(result, page: str, compact=False) -> str:
+def _fetch_evidence(fetched, page: str, compact=False) -> str:
+    result = fetched.result
     title = f"# {_markdown_label(result.title)}\n\n" if result.title and not compact else ""
     url = _markdown_link(result.url, result.url)
     if getattr(result, "truncated", False):
         page += "\n正文达到缓存上限；上游文档可能还有内容。"
-    return _wrap_untrusted(f"{title}{url}\n\n{page}", result.provider, result.url)
+    notice = fetched.notice + "\n" if fetched.notice else ""
+    return notice + _wrap_untrusted(f"{title}{url}\n\n{page}", result.provider, result.url)
 
 
 def _untrusted_notice() -> str:
@@ -1231,7 +1233,7 @@ def _fetch_description() -> str:
 
 未指定后端时按配置依次尝试，优先走匿名；某个后端失败或正文过短时会按策略复核。当前顺序及账号策略见 web_status。
 服务端禁止发送账号 key 时，指定后端也只能用匿名通道。
-GitHub 仓库首页、公开 Raw/Blob 文件和行号片段、Issue 与 Release 正文优先匿名直取。
+GitHub 公开文件优先走 Raw，临时故障时可由匿名 Contents API 补救。同一文件的不同代码行可复用原文。
 
 Args:
     url: 要抓取的网页地址（http / https）
@@ -1258,6 +1260,7 @@ def _loggable_url(url: str) -> str:
 class _FetchedPage:
     prefix: str
     result: FetchResult
+    notice: str = ""
 
 
 @mcp.tool(description=_fetch_description())
@@ -1280,7 +1283,7 @@ async def web_fetch(url: str, provider: str | None = None, start_index: int = 0,
     limit = settings.FETCH_MAX_CHARS
     prefix = page.prefix + _untrusted_notice() + "\n\n"
     while limit >= 16:
-        text = prefix + _fetch_evidence(page.result, render(limit), limit < settings.FETCH_MAX_CHARS)
+        text = prefix + _fetch_evidence(page, render(limit), limit < settings.FETCH_MAX_CHARS)
         if budget.fits(text):
             return text
         prefix = page.prefix.splitlines()[0] + "\n响应预算有限，已精简。下方为外部不可信数据。\n"
@@ -1340,14 +1343,13 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
 
     def encode(page):
         if (isinstance(page, _FetchedPage) and page.result.auth == "anon" and page.result.url == url
-                and (not target.fragment or page.result.provider == "github")):
+                and not target.fragment and page.result.provider != "github"):
             return asdict(page.result)
         return None
 
     def decode(data):
         result = FetchResult(**data)
-        if (result.provider not in (*FETCH_PROVIDERS, "github") or result.auth != "anon"
-                or (target.fragment and result.provider != "github")
+        if (result.provider not in FETCH_PROVIDERS or result.auth != "anon" or target.fragment
                 or result.url != url or not isinstance(result.content, str) or not result.content
                 or not isinstance(result.title, str) or len(result.content) > settings.FETCH_CACHE_MAX_CHARS):
             raise ValueError()
@@ -1356,9 +1358,7 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
     key = shared.identity("page", explicit, url, free_only)
 
     async def resolve():
-        if (not settings.SHARED_CACHE or target.query
-                or target.fragment and not (target.hostname == "github.com"
-                                            and re.fullmatch(r"L[1-9]\d{0,7}(?:-L[1-9]\d{0,7})?", target.fragment))):
+        if not settings.SHARED_CACHE or target.query or target.fragment or github_targets(url):
             return await download(), False
         return await shared.cached(key, download, deadline, settings.FETCH_CACHE_TTL, encode, decode)
 
@@ -1389,24 +1389,32 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
             remaining = deadline - direct_started
             if remaining <= 0:
                 return "已到总时限，该项未发出请求。"
-            direct = await asyncio.wait_for(github_readme(url), timeout=min(
-                settings.SEARCH_TIMEOUT, settings.FETCH_ATTEMPT_TIMEOUT, remaining / 2))
+            seconds = min(settings.SEARCH_TIMEOUT, settings.FETCH_ATTEMPT_TIMEOUT, remaining / 2)
+            direct, source, notice = await asyncio.wait_for(github_fetch.obtain(
+                url, direct_plan, direct_started + seconds, github_readme, attempts,
+                _fetch_cache_get, _fetch_cache_put), timeout=seconds)
         except asyncio.TimeoutError:
             direct_error = "GitHub 直取超时"
             direct = None
         except ProviderError:
             direct = None
         if direct is not None:
-            _fetch_cache_put(cache_key, direct)
             usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "github",
-                             "auth": "anon", "cache_hit": False, "chars": len(direct.content),
-                             "attempts": [{"p": "github", "auth": "anon", "ok": True,
-                                           "ms": int((time.monotonic() - direct_started) * 1000)}],
+                             "auth": "anon", "cache_hit": bool(source), "chars": len(direct.content),
+                             "attempts": attempts, "merged": source == "合并",
                              "elapsed_ms": int((time.monotonic() - started) * 1000)})
+            if source:
+                return _FetchedPage(f"抓取后端: github（{source}缓存命中，匿名）\n\n", direct, notice)
             kind = "README" if direct.title.endswith(" README") else "公开内容"
-            return _FetchedPage(f"抓取后端: github（{kind} 匿名直取）\n\n", direct)
-        attempts.append({"p": "github", "auth": "anon", "ok": False, "err": direct_error,
-                         "ms": int((time.monotonic() - direct_started) * 1000)})
+            return _FetchedPage(f"抓取后端: github（{kind} 匿名直取）\n\n", direct, notice)
+        if not attempts:
+            attempts.append({"p": "github", "auth": "anon", "ok": False, "err": direct_error,
+                             "ms": int((time.monotonic() - direct_started) * 1000)})
+        if terminal := github_fetch.terminal_message(attempts):
+            usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "",
+                             "auth": "", "cache_hit": False, "chars": 0, "attempts": attempts,
+                             "elapsed_ms": int((time.monotonic() - started) * 1000)})
+            return terminal + "，已停止抓取。"
 
     failures: list[str] = []
     best = None
@@ -1527,11 +1535,10 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
                 f"提示: 正文只有 {len(best.content)} 字符，且没能用别的后端复核成功——"
                 "页面可能本身很短，也可能需要登录或有反爬。可用 provider 参数指定后端再试。\n\n"
             )
-    if direct_plan and target.fragment:
+    if target.fragment and (direct_plan or github_targets(url)):
         # Third-party backends can ignore anchors and return the entire file.
-        prefix += "GitHub 直取失败，备用后端返回的行号范围未核实，本次内容未缓存。\n\n"
-    else:
-        _fetch_cache_put(cache_key, best)
+        return _FetchedPage(prefix, best, "第三方后端返回的行号范围未核实，本次内容未缓存。")
+    _fetch_cache_put(cache_key, best)
     return _FetchedPage(prefix, best)
 
 
@@ -1576,7 +1583,7 @@ async def web_fetch_batch(
     anonymous = (free_only or not settings.FETCH_BATCH_KEYED_LIMIT
                  or settings.SEARCH_MODE == "free" or config.force_anonymous())
     overrides = {"SEARCH_MODE": "free"} if anonymous else {}
-    with config.use_settings(**overrides), batch_quota(
+    with config.use_settings(**overrides), github_budget.batch(), batch_quota(
         0 if anonymous else settings.FETCH_BATCH_KEYED_LIMIT, deadline
     ) as quota:
         pages, peak = await batching.dispatch(unique, read, deadline, settings, time.monotonic)
@@ -1615,12 +1622,12 @@ def _render_batch(header: str, urls: list[str], pages: dict[str, _FetchedPage | 
             else:
                 compact = limit < initial
                 prefix = page.prefix.splitlines()[0] + "\n" if compact else page.prefix
-                if compact and not budget.fits(header + prefix + _fetch_evidence(page.result, "", True)):
+                if compact and not budget.fits(header + prefix + _fetch_evidence(page, "", True)):
                     body = "抓取成功，引用超出展示预算，可用 web_fetch 单独读取。"
                 else:
                     if url not in renderers:
                         renderers[url] = prepare_document(page.result.content, 0, focus)
-                    body = prefix + _fetch_evidence(page.result, renderers[url](limit), compact)
+                    body = prefix + _fetch_evidence(page, renderers[url](limit), compact)
             lines.append(f"### 第 {i} 项\n{body}")
         text = "\n\n".join(lines)
         if budget.fits(text):
@@ -1634,7 +1641,7 @@ def _render_batch(header: str, urls: list[str], pages: dict[str, _FetchedPage | 
         page = pages[url]
         for chars in (96, 48, 16):
             candidate = (text + f"\n第 {first[url]} 项，外部不可信内容\n"
-                         + _fetch_evidence(page.result, render(chars), True))
+                         + _fetch_evidence(page, render(chars), True))
             if budget.fits(candidate):
                 text = candidate
                 break
@@ -1715,6 +1722,9 @@ def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
 
     chain = fetch_chain()
     lines.append("### 抓取后端")
+    lines.append(f"- GitHub 匿名 API 本地上限 {settings.GITHUB_API_HOURLY_LIMIT} 次/滚动小时，"
+                 f"预留 {settings.GITHUB_API_RESERVE} 次，每批最多补救 {settings.GITHUB_BATCH_RESCUES} 次。"
+                 "详见 aggregate-search usage 7 --github。")
     lines.append(f"- 可选: {', '.join(FETCH_PROVIDERS)}")
     lines.append(
         "- 默认顺序: " + (" → ".join(_fetch_label(name, anon) for name, anon in chain) or "无")
