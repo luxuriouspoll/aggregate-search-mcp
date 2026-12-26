@@ -237,10 +237,36 @@ def _check_deadline() -> None:
         raise ProviderError(f"{NETWORK_ERROR}: 等待超过总时限，已放弃", sent=False)
 
 
+def _current_batch_quota():
+    quota = _BATCH_QUOTA.get()
+    current, live = config.get_settings(), config.get_live_settings()
+    if quota is not None and live.revision > current.revision:
+        quota.limit = min(quota.limit, live.FETCH_BATCH_KEYED_LIMIT)
+    return quota
+
+
+def reserve_github_token() -> bool:
+    """Share the fetch batch account cap, without touching anonymous REST counters."""
+    _check_deadline()
+    quota = _current_batch_quota()
+    if quota is not None:
+        if quota.reserved >= quota.limit:
+            return False
+        quota.reserved += 1
+    return True
+
+
 async def _guard_account_request(request: httpx.Request) -> None:
     # 这些 API 不依赖 Cookie 鉴权；连接池可共享，但不能复用别的账号的 Cookie。
     request.headers.pop("Cookie", None)
     _check_deadline()
+    if request.extensions.get("aggregate_github_token"):
+        url = request.url
+        token = config.github_token()
+        if (not token or request.method != "GET" or url.scheme != "https" or url.host != "api.github.com"
+                or url.port not in (None, 443) or url.userinfo or not url.path.startswith("/repos/")
+                or request.headers.get("Authorization") != "Bearer " + token):
+            raise ProviderError("GitHub 认证策略已变化，已取消本次请求", sent=False)
     if _ACCOUNT_CALL.get() and config.force_anonymous():
         raise ProviderError("服务端已禁止发送账号 key", sent=False)
 
@@ -497,10 +523,7 @@ async def _with_keys(name: str, call, record: CallRecord | None = None, *, pool:
         current, live = config.get_settings(), config.get_live_settings()
         revoked = (() if current.revision == live.revision else set(pool.keys) - set(live.API_KEYS.get(name, ())))
         # 同一事件循环内，从检查到预占完成没有 await；跨页并发和失败换 key 均受限。
-        quota = _BATCH_QUOTA.get()
-        if quota is not None and live.revision > current.revision:
-            # A reload may tighten a running batch. Never give it additional reservations.
-            quota.limit = min(quota.limit, live.FETCH_BATCH_KEYED_LIMIT)
+        quota = _current_batch_quota()
         if quota is not None and quota.reserved >= quota.limit:
             if last_error is not None:
                 raise ProviderError(

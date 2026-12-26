@@ -77,7 +77,7 @@ from .providers.base import (
     scrub_urls,
 )
 from .quality import is_complex_query, rank_and_assess
-from .reading import github_readme, github_targets, prepare_document
+from .reading import github_readme, github_targets, prepare_document, validate_github_path
 from .excerpts import excerpt_plan
 from .routing import REGION_LABELS, RegionDecision, normalize_region, order_escalation
 
@@ -983,7 +983,7 @@ async def _search(
         if (settings.SHARED_CACHE and not requested and mode in ("auto", "free")
                 and not (time_window or site_list or excluded or is_complex_query(query))
                 and all(n in anonymous for n in plan)):
-            cache_id = shared.identity("round", query, per_provider, plan, mode, region_choice, as_of.date())
+            cache_id = shared.disk_identity("round", query, per_provider, plan, as_of.date())
             (got, _, recs), _ = await shared.cached(cache_id, first_round, deadline,
                                                      settings.SEARCH_CACHE_TTL, pack, unpack)
         else:
@@ -1233,7 +1233,7 @@ def _fetch_description() -> str:
 
 未指定后端时按配置依次尝试，优先走匿名；某个后端失败或正文过短时会按策略复核。当前顺序及账号策略见 web_status。
 服务端禁止发送账号 key 时，指定后端也只能用匿名通道。
-GitHub 公开文件优先走 Raw，临时故障时可由匿名 Contents API 补救。同一文件的不同代码行可复用原文。
+GitHub 公开文件优先走匿名 Raw。Contents 补救和 Issue、PR、Release 读取按配置使用 GitHub API。
 
 Args:
     url: 要抓取的网页地址（http / https）
@@ -1310,6 +1310,7 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
         valid_url = valid_url and target.username is None and "\\" not in url
         valid_url = valid_url and not any(char.isspace() for char in target.hostname)
         target.port  # Validate malformed and out-of-range ports before contacting providers.
+        validate_github_path(url, target)
     except ValueError:
         valid_url = False
     if not valid_url:
@@ -1360,7 +1361,10 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
     async def resolve():
         if not settings.SHARED_CACHE or target.query or target.fragment or github_targets(url):
             return await download(), False
-        return await shared.cached(key, download, deadline, settings.FETCH_CACHE_TTL, encode, decode)
+        # A completed anonymous page can cross free/auto modes. Keep free_only
+        # on the in-flight key above: auto work may still fall back to an account.
+        disk_key = shared.disk_identity("page", explicit, url)
+        return await shared.cached(disk_key, download, deadline, settings.FETCH_CACHE_TTL, encode, decode)
 
     if explicit or not settings.FETCH_CACHE_TTL:
         return await download()
@@ -1400,13 +1404,14 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
             direct = None
         if direct is not None:
             usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "github",
-                             "auth": "anon", "cache_hit": bool(source), "chars": len(direct.content),
+                             "auth": direct.auth, "cache_hit": bool(source), "chars": len(direct.content),
                              "attempts": attempts, "merged": source == "合并",
                              "elapsed_ms": int((time.monotonic() - started) * 1000)})
+            method = "Token" if direct.auth == "key" else "匿名"
             if source:
-                return _FetchedPage(f"抓取后端: github（{source}缓存命中，匿名）\n\n", direct, notice)
+                return _FetchedPage(f"抓取后端: github（{source}缓存命中，{method}）\n\n", direct, notice)
             kind = "README" if direct.title.endswith(" README") else "公开内容"
-            return _FetchedPage(f"抓取后端: github（{kind} 匿名直取）\n\n", direct, notice)
+            return _FetchedPage(f"抓取后端: github（{kind} {method}直取）\n\n", direct, notice)
         if not attempts:
             attempts.append({"p": "github", "auth": "anon", "ok": False, "err": direct_error,
                              "ms": int((time.monotonic() - direct_started) * 1000)})
@@ -1722,6 +1727,7 @@ def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
 
     chain = fetch_chain()
     lines.append("### 抓取后端")
+    lines.append("- " + github_budget.token_status(bool(settings.GITHUB_TOKEN), bool(config.github_token())))
     lines.append(f"- GitHub 匿名 API 本地上限 {settings.GITHUB_API_HOURLY_LIMIT} 次/滚动小时，"
                  f"预留 {settings.GITHUB_API_RESERVE} 次，每批最多补救 {settings.GITHUB_BATCH_RESCUES} 次。"
                  "详见 aggregate-search usage 7 --github。")
@@ -1833,8 +1839,9 @@ async def web_status(usage_days: int | None = None) -> str:
         return text
     # 保留账号策略，按整行精简。CLI status 仍可查看完整诊断。
     policy = "已启用" if config.force_anonymous() else "未启用"
+    token_policy = github_budget.token_status(bool(settings.GITHUB_TOKEN), bool(config.github_token()))
     short = (f"## 聚合搜索状态（v{__version__}）\n{redact(runtime[0])}\n"
-             f"SEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。\n已按预算精简。")
+             f"SEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。\n{token_policy}。已按预算精简。")
     for line in text.splitlines()[2:]:
         if not budget.fits(short + "\n" + line):
             break

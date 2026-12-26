@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -12,7 +13,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from decimal import Decimal, DecimalException
 from pathlib import Path
@@ -70,6 +71,7 @@ def _connect() -> sqlite3.Connection | None:
                         raise sqlite3.OperationalError("无法启用 WAL")
                 # 预占提交后就会花费上游额度，写 WAL 时也要保证提交的持久性。
                 conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA wal_autocheckpoint=100")
                 if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
                     with conn:
                         conn.execute("BEGIN IMMEDIATE")
@@ -93,6 +95,25 @@ def _connect() -> sqlite3.Connection | None:
                     continue
                 log(f"状态数据库不可用（无法记录冷却和用量）：{exc}")
                 return None
+
+
+@atexit.register
+def _shutdown() -> None:
+    """Checkpoint only an existing connection, without waiting on writers or readers."""
+    global _CONN
+    if not _LOCK.acquire(blocking=False):
+        return
+    try:
+        conn, _CONN = _CONN, None
+        if conn is not None:
+            with suppress(Exception):
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            with suppress(Exception):
+                conn.close()
+        _LEGACY_READY.clear()
+    finally:
+        _LOCK.release()
 
 
 def reset_connection() -> None:

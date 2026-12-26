@@ -120,6 +120,14 @@ def started_at(timestamp: float) -> str:
 START = snapshot(ROOT)
 SOURCE_ID = hashlib.sha256(os.fsencode(os.path.normcase(str(ROOT)))).hexdigest()
 TRANSPORT = "cli"
+HOST = "unknown"
+CLIENTS = ("antigravity", "codex", "claude", "cursor", "zcode", "deepseek", "cline", "vscode")
+
+
+def client_host(name: str) -> str:
+    if name == "code":
+        return "vscode"
+    return name if name in CLIENTS else "other"
 
 
 def describe() -> tuple[str, list[str]]:

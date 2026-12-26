@@ -10,7 +10,7 @@ import math
 import random
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -27,11 +27,22 @@ _TRANSIENT = {"http_502", "http_503", "http_504", "network", "timeout", "max_con
 _COMMIT = re.compile(r"[0-9a-fA-F]{40}")
 _VERSION = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?")
 _TERMINAL = {"oversize": "GitHub 文件超过 2 MB 上限", "binary": "GitHub 二进制文件不支持文本读取",
-             "range_empty": "GitHub 所选行号范围没有可读文本"}
+             "range_empty": "GitHub 所选行号范围没有可读文本",
+             "token_revoked": "GitHub 认证配置已变化，已丢弃响应，未转发给第三方",
+             "token_failed": "GitHub 认证请求未成功，未转发给第三方"}
+
+
+def _terminal_code(attempts):
+    if not attempts:
+        return None
+    last = attempts[-1]
+    if last.get("code") in _TERMINAL:
+        return last["code"]
+    return "token_failed" if last.get("auth") == "key" and not last.get("ok") else None
 
 
 def terminal_message(attempts):
-    return _TERMINAL.get(attempts[-1].get("code")) if attempts else None
+    return _TERMINAL.get(_terminal_code(attempts))
 
 
 def ttl(url):
@@ -72,7 +83,7 @@ def _rescue(targets):
     if (len(path) > 1 and short not in ("HEAD", "main", "master")
             and not _COMMIT.fullmatch(short) and not _VERSION.fullmatch(short)):
         return None
-    return base + "/contents/" + "/".join(path) + "?ref=" + quote(ref, safe="")
+    return base + "/contents/" + "/".join(path) + "?ref=" + quote(unquote(ref), safe="")
 
 
 def _wait(headers):
@@ -86,44 +97,78 @@ def _wait(headers):
         return 60
 
 
-def _event(channel, reason, **fields):
+def _event(channel, reason, *, auth="anon", **fields):
     events = _EVENTS.get()
-    row = dict(p="github", channel=channel, auth="anon", ok=reason == "ok", code=reason, **fields)
+    row = dict(p="github", channel=channel, auth=auth, ok=reason == "ok", code=reason, **fields)
     if reason != "ok":
         row["err"] = "GitHub " + reason
     if events is not None:
         events.append(row)
 
 
-async def _request(client, target, channel, *, retry=False):
-    """Classify each attempt without logging paths, bodies, credentials or headers."""
-    if channel == "raw":
-        return await _send(client, target, channel, retry)
+async def _request(client, target, channel):
+    """REST only. Raw never takes a credential or a REST reservation."""
+    if channel not in ("metadata", "contents") or not target.startswith(_API):
+        raise ValueError("invalid GitHub REST endpoint")
+    token = config.github_token()
+    auth = "key" if token else "anon"
     end = _END.get() or time.monotonic() + config.get_settings().SEARCH_TIMEOUT
     ticket = budget.Ticket(end)
     if channel == "contents" and not budget.claim_rescue(ticket):
-        _event(channel, "batch_limit", sent=False)
-        return None, "batch_limit", 0
+        _event(channel, "batch_limit", sent=False, auth=auth)
+        return None, auth
+    if token:
+        try:
+            if not providers.reserve_github_token():
+                _event(channel, "batch_limit", sent=False, auth=auth)
+                return None, auth
+            text, _, _ = await _send(client, target, channel, token=token)
+        except ProviderError:
+            _event(channel, "token_failed", sent=False, auth=auth)
+            return None, auth
+        if text and token != config.github_token():
+            _discard_revoked(_EVENTS.get())
+            return None, auth
+        return text, auth
     try:
         reason = await budget.acquire(ticket)
         if reason:
             _event(channel, reason, sent=False)
-            return None, reason, 0
-        return await _send(client, target, channel, retry)
+            return None, auth
+        text, _, _ = await _send(client, target, channel)
+        return text, auth
     finally:
         if ticket.probe:
             await asyncio.to_thread(budget.finish, ticket)
 
 
-async def _send(client, target, channel, retry):
+def _discard_revoked(attempts):
+    """Keep the actual dispatch count, but never publish a stale authenticated reply."""
+    if attempts is None:
+        return
+    if attempts and attempts[-1].get("auth") == "key":
+        attempts[-1].update(ok=False, code="token_revoked", err="GitHub token_revoked")
+    else:
+        attempts.append(dict(p="github", channel="file", auth="key", ok=False, sent=False,
+                             code="token_revoked", merged=True))
+
+
+async def _send(client, target, channel, *, retry=False, token=""):
     is_api = channel != "raw"
     headers = {"Accept": "application/vnd.github.raw+json"} if channel == "contents" else {}
+    options = {}
+    if token:
+        if not is_api or not target.startswith(_API) or token != config.github_token():
+            raise ProviderError("GitHub 认证请求已取消", sent=False)
+        headers["Authorization"] = "Bearer " + token
+        options["extensions"] = {"aggregate_github_token": True}
     started = time.monotonic()
+    sent = True
     reason, status, wait = "timeout", 0, 0
     data = bytearray()
     try:
         async with client.stream("GET", target, headers=headers, follow_redirects=False,
-                                 timeout=config.get_settings().SEARCH_TIMEOUT) as response:
+                                 timeout=config.get_settings().SEARCH_TIMEOUT, **options) as response:
             status = response.status_code
             wait = _wait(response.headers)
             if status != 200:
@@ -139,7 +184,7 @@ async def _send(client, target, channel, retry):
                                           or wait or b"rate limit" in data.lower()):
                         wait = wait or 60
                         reason = "rate_limit"
-            if is_api:
+            if is_api and not token:
                 await asyncio.to_thread(budget.observe, response.headers, status, wait)
             if status == 200:
                 async for chunk in response.aiter_bytes(chunk_size=65536):
@@ -157,9 +202,12 @@ async def _send(client, target, channel, retry):
                         if not isinstance(item, dict):
                             raise ValueError()
                         title = item.get("title") or item.get("name") or item.get("tag_name")
-                        if not isinstance(title, str) or not isinstance(item.get("body"), str):
+                        if not isinstance(title, str) or not title.strip() or "body" not in item:
                             raise ValueError()
-                        text = f"# {title}\n\n{item['body']}"
+                        body = item["body"]
+                        if body is not None and not isinstance(body, str):
+                            raise ValueError()
+                        text = f"# {title}" + (f"\n\n{body}" if body else "")
                     if text.strip():
                         reason = "ok"
                         return text, reason, wait
@@ -169,11 +217,13 @@ async def _send(client, target, channel, retry):
     except httpx.HTTPError:
         reason = "network"
     except ProviderError as exc:
+        sent = exc.sent
         reason = "oversize" if "字节上限" in str(exc) else "network"
     except (ValueError, RecursionError):
         reason = "invalid_text"
     finally:
-        _event(channel, reason, status=status, retry=retry, ms=int((time.monotonic()-started)*1000))
+        _event(channel, reason, auth="key" if token else "anon", status=status, retry=retry,
+               sent=sent, ms=int((time.monotonic()-started)*1000))
     return None, reason, wait
 
 
@@ -193,12 +243,12 @@ async def _raw(client, targets):
             for target in targets:
                 if paused():
                     return None, True
-                text, reason, wait = await _request(client, target, "raw")
+                text, reason, wait = await _send(client, target, "raw")
                 if reason in {"http_502", "http_503", "http_504"} and not wait:
                     await asyncio.sleep(random.uniform(.15, .35))
                     if paused():
                         return None, True
-                    text, reason, wait = await _request(client, target, "raw", retry=True)
+                    text, reason, wait = await _send(client, target, "raw", retry=True)
                 if text is not None:
                     return text, False
                 if reason == "http_404":
@@ -222,9 +272,10 @@ async def _raw(client, targets):
 
 async def read(url, plan):
     targets, title, lines, metadata = plan
+    auth = "anon"
     async with providers.client_for("github") as client:
         if metadata:
-            text, _, _ = await _request(client, targets[0], "metadata")
+            text, auth = await _request(client, targets[0], "metadata")
             if text:
                 title = text.partition("\n")[0].removeprefix("# ")
         else:
@@ -243,10 +294,10 @@ async def read(url, plan):
                 if not endpoint:
                     _event("contents", "ambiguous_ref", sent=False)
                 else:
-                    text, _, _ = await _request(client, endpoint, "contents")
+                    text, auth = await _request(client, endpoint, "contents")
     if not text:
         return None
-    result = FetchResult("github", url, redact(title), redact(text), "anon")
+    result = FetchResult("github", url, redact(title), redact(text), auth)
     return result if _EVENTS.get() is not None else select(result, url, lines)
 
 
@@ -278,8 +329,11 @@ async def obtain(url, plan, deadline, reader, attempts, get_memory, put_memory):
         end = _END.set(deadline)
         try:
             result = await reader(base)
-            if result and (result.url != base or result.provider != "github"
-                           or result.auth != "anon" or result.truncated):
+            if result and result.auth == "key" and not config.github_token():
+                _discard_revoked(attempts)
+                return None
+            if result and (result.url != base or result.provider != "github" or result.truncated
+                           or result.auth not in ("anon", "key")):
                 raise ProviderError("GitHub 文件来源或完整性无法核实")
             return result
         finally:
@@ -305,11 +359,15 @@ async def obtain(url, plan, deadline, reader, attempts, get_memory, put_memory):
         return result
 
     async def resolve():
-        value, disk = await shared.cached(key, download, deadline, lifetime, encode, decode)
+        if config.github_token() and plan[3]:
+            value, disk = await download(), False
+        else:
+            disk_key = shared.disk_identity("github", targets)
+            value, disk = await shared.cached(disk_key, download, deadline, lifetime, encode, decode)
         # The owner's attempts list is local to its task. Propagate hard stops
         # without duplicating its HTTP statistics for every waiting line range.
-        code = attempts[-1]["code"] if terminal_message(attempts) else "joined"
-        return value, disk, code
+        code = _terminal_code(attempts) if value is None else None
+        return value, disk, code or "joined"
 
     if doc is not None:
         source = "内存"
@@ -319,11 +377,14 @@ async def obtain(url, plan, deadline, reader, attempts, get_memory, put_memory):
             attempts.append(dict(p="github", channel="file", auth="anon", ok=False,
                                  sent=False, code=code, merged=True))
         source = "共享" if disk else "合并" if joined else ""
-        if doc and not source:
+        if doc and doc.auth == "anon" and not source:
             put_memory(key, doc)
     else:
         doc, source = await download(), ""
     if not doc:
+        return None, "", ""
+    if doc.auth == "key" and not config.github_token():
+        _discard_revoked(attempts)
         return None, "", ""
     selected = select(doc, url, lines)
     notice = ""

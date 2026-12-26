@@ -193,7 +193,8 @@ def observe(headers, status, wait):
 def snapshot():
     """Read-only, without a separate rate-limit request to GitHub."""
     s = config.get_settings()
-    data = dict(used_hour=0, hourly_limit=s.GITHUB_API_HOURLY_LIMIT,
+    data = dict(token_configured=bool(s.GITHUB_TOKEN), token_enabled=bool(config.github_token()),
+                used_hour=0, hourly_limit=s.GITHUB_API_HOURLY_LIMIT,
                 reserve=s.GITHUB_API_RESERVE, remaining=None, reset_at=None, pause_seconds=0)
     try:
         path = config.checked_database(_DATABASE)
@@ -209,3 +210,9 @@ def snapshot():
     except _ERRORS:
         data["used_hour"] = None
     return data
+
+
+def token_status(configured, enabled):
+    if not configured:
+        return "GITHUB_TOKEN 未配置"
+    return "GITHUB_TOKEN 已启用" if enabled else "GITHUB_TOKEN 已配置但禁用"

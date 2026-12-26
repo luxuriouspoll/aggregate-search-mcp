@@ -60,9 +60,10 @@ def _directory() -> Path:
 def _publish(transport: str) -> Path:
     process = psutil.Process()
     created = _created(process)
+    runtime_info.HOST = runtime_info.client_host(_host(process))
     installed, kind = runtime_info.installation()
     data = {
-        "schema": 1, "pid": process.pid, "created_us": created, "host": _host(process),
+        "schema": 1, "pid": process.pid, "created_us": created, "host": runtime_info.HOST,
         "transport": transport, "version": __version__, "installed": installed,
         "installation": kind, "source_id": runtime_info.SOURCE_ID,
         "fingerprint": runtime_info.START.fingerprint,
@@ -85,8 +86,8 @@ def _publish(transport: str) -> Path:
 @contextmanager
 def registered(transport: str):
     """The registry is advisory. Failure never stops stdio or writes to stdout."""
-    previous = runtime_info.TRANSPORT
-    runtime_info.TRANSPORT = transport
+    previous = runtime_info.TRANSPORT, runtime_info.HOST
+    runtime_info.TRANSPORT, runtime_info.HOST = transport, "unknown"
     path = None
     try:
         try:
@@ -95,7 +96,7 @@ def registered(transport: str):
             config.log("无法登记本机 MCP 实例，服务继续运行。")
         yield
     finally:
-        runtime_info.TRANSPORT = previous
+        runtime_info.TRANSPORT, runtime_info.HOST = previous
         if path is not None:
             try:
                 if path.parent == _directory():
@@ -156,6 +157,7 @@ def _registered_rows(report, disk):
                                            data["installed"] and data["installed"] != data["version"]):
                     state = "metadata_changed"
             row = {key: data[key] for key in ("pid", "host", "transport", "version", "installed", "installation")}
+            row["host"] = runtime_info.client_host(row["host"])
             row.update(state=state, registered=True, started=runtime_info.started_at(proc.create_time()))
             report["instances"].append(row)
             processes.append(proc)
@@ -181,7 +183,7 @@ def _add_unregistered(report, processes):
             if proc.username() != own.username() or proc.status() == psutil.STATUS_ZOMBIE:
                 continue
             report["instances"].append({
-                "pid": proc.pid, "host": _host(proc), "transport": None, "version": None,
+                "pid": proc.pid, "host": runtime_info.client_host(_host(proc)), "transport": None, "version": None,
                 "installed": None, "installation": "unknown", "registered": False, "state": "unknown",
                 "started": runtime_info.started_at(proc.create_time()),
             })

@@ -21,6 +21,201 @@ with offline_env():
 
 
 class SharedTests(unittest.IsolatedAsyncioTestCase):
+    def test_disk_key_is_stable_across_client_only_settings(self):
+        def keys():
+            return (shared.identity("round", "query"), shared.disk_identity("round", "query"),
+                    shared.disk_identity("page", "url"), shared.disk_identity("github", "file"))
+        before = keys()
+        with config.use_settings(revision=99, USAGE_LOG=True, USAGE_LOG_DETAILS=True,
+                                 API_KEYS={"exa": ("dummy-demo",)}, DAILY_LIMITS={"exa":2},
+                                 MONTHLY_LIMITS={"exa":3}, SEARCH_RESPONSE_MAX_BYTES=4000,
+                                 SEARCH_RESPONSE_MAX_TOKENS=600, FETCH_MAX_CHARS=1200, EARLY_RETURN_MS=12):
+            after = keys()
+        self.assertNotEqual(before[0], after[0])
+        self.assertEqual(before[1:], after[1:])
+        for option in (dict(FREE_PROVIDERS=("parallel",)), dict(NEAR_DEDUP=False),
+                       dict(SEARCH_TIMEOUT=71), dict(FETCH_CACHE_MAX_CHARS=2222)):
+            with self.subTest(option=option), config.use_settings(**option):
+                self.assertNotEqual(before[1], keys()[1])
+        with config.use_settings(USE_SYSTEM_PROXY=True):
+            with patch.dict(os.environ, HTTPS_PROXY="http://127.0.0.1:8001"):
+                first = keys()
+            with patch.dict(os.environ, HTTPS_PROXY="http://127.0.0.1:8002"):
+                self.assertTrue(all(a != b for a,b in zip(first, keys())))
+        with config.use_settings(SEARCH_CACHE_TTL=17):
+            self.assertNotEqual(before[1], keys()[1])
+            self.assertEqual(before[2:], keys()[2:])
+        with config.use_settings(GITHUB_TAG_TTL=29):
+            self.assertNotEqual(before[3], keys()[3])
+            self.assertEqual(before[1:3], keys()[1:3])
+
+    async def test_document_examples_reuse_without_persisting_signed_or_secret_values(self):
+        with config.use_settings(SHARED_CACHE=True, API_KEYS={"exa": ("fixture-sensitive-value",)}):
+            async def check(key, value, expect):
+                async def work():
+                    return value
+                for step in range(2):
+                    actual, hit = await shared.cached(key, work, time.monotonic()+3, 45,
+                                                      lambda v:v, lambda v:v)
+                    self.assertEqual(actual, value)
+                    self.assertEqual(hit, expect and step==1, key)
+            await check("code", {"content":"Examples: ?token=demo, ?api_key=YOUR_KEY, ?auth=example"}, True)
+            await check("snippet", {"demo":[{"snippet":"Docs show ?token=demo"}]}, True)
+            await check("url", {"url":"https://example.org/?token=demo"}, False)
+            await check("url2", {"items":[{"url":"https://example.org/?%74oken=example"}]}, False)
+            await check("signed", {"content":"curl https://example.org/?X-Amz-Signature=signed-test"}, False)
+            await check("signed2", {"content":"X-Goog-Signature=signed-test"}, False)
+            await check("secret", {"content":"?token=fixture-sensitive-value"}, False)
+            await check("private", {"content":"private", "auth":"key"}, False)
+            await check("huge", {"content":"z" * shared._MAX_PAYLOAD}, False)
+            payload = (self.home / "shared-cache.sqlite3").read_bytes()
+            self.assertNotIn(b"fixture-sensitive-value", payload)
+            self.assertNotIn(b"signed-test", payload)
+
+    async def test_semantic_change_is_not_reused_but_revision_reload_is(self):
+        fetches = []
+
+        async def fetch(name, url, anonymous):
+            fetches.append(name)
+            return FetchResult(name, url, content="Public ?token=demo\n" * 50, auth="anon")
+
+        url = "https://example.org/documentation"
+        first = replace(config.get_settings(), SHARED_CACHE=True, USAGE_LOG=False, SEARCH_MODE="free")
+        with patch.object(server, "run_fetch", fetch):
+            for settings in (first, replace(first, revision=1, FETCH_MAX_CHARS=1001),
+                             replace(first, revision=2, FETCH_CACHE_MAX_CHARS=2000)):
+                with patch.object(config, "_SETTINGS", settings):
+                    server._fetch_cache_clear()
+                    self.assertIn("Public ?token=demo", await server.web_fetch(url))
+        self.assertEqual(len(fetches), 2)
+
+    async def test_anonymous_github_memory_reuse_preserves_revision_and_mode_boundaries(self):
+        url = "https://github.com/example/repo/blob/main/doc.txt"
+        result = FetchResult("github", url, content="line1\nline2\n", auth="anon")
+        with (config.use_settings(SHARED_CACHE=False, SEARCH_MODE="auto", USAGE_LOG=False),
+              patch.object(server, "github_readme", return_value=result) as read):
+            await server.web_fetch_batch([url+"#L1"], free_only=True)
+            self.assertIn("缓存命中", await server.web_fetch(url+"#L2"))
+            self.assertEqual(read.await_count, 1)
+            with config.use_settings(revision=91):
+                await server.web_fetch(url+"#L1")
+            self.assertEqual(read.await_count, 2)
+
+    async def test_ordinary_pages_cross_free_auto_without_hard_lock(self):
+        from aggregate_search import usage
+        calls = []
+
+        async def fetch(name, url, anonymous):
+            calls.append((url, anonymous))
+            return FetchResult(name, url, content="Public data " * 50, auth="anon")
+
+        with (patch.object(config, "_SETTINGS", replace(config.get_settings(), SEARCH_NO_ACCOUNT_KEYS=False)),
+              patch.object(server, "run_fetch", fetch),
+              patch.object(usage, "log_event") as logger):
+            for index, modes in enumerate((("free", "auto"), ("auto", "free"))):
+                url = f"https://example.org/doc-{index}"
+                for phase, mode in enumerate(modes):
+                    current = replace(config.get_settings(), SHARED_CACHE=True, SEARCH_MODE=mode,
+                                      revision=phase, USAGE_LOG=bool(phase))
+                    with patch.object(config, "_SETTINGS", current):
+                        server._fetch_cache_clear()
+                        result = await server.web_fetch_batch([url], free_only=mode == "free")
+                        self.assertEqual("共享缓存命中" in result, phase == 1)
+                        self.assertFalse(config.force_anonymous())
+                self.assertEqual(len(calls), index + 1)
+            self.assertTrue(all(anon for _, anon in calls))
+            self.assertTrue(any(c.args[0].get("cache_hit") for c in logger.call_args_list))
+
+    async def test_page_cache_does_not_cross_lock_or_network_changes(self):
+        async def fetch(name, url, anonymous):
+            return FetchResult(name, url, content="anonymous " * 50, auth="anon")
+
+        base = replace(config.get_settings(), SEARCH_MODE="free", SHARED_CACHE=True,
+                       SEARCH_NO_ACCOUNT_KEYS=True, USAGE_LOG=False)
+        variants = [base, replace(base, SEARCH_NO_ACCOUNT_KEYS=False),
+                    replace(base, SEARCH_PROXY="http://localhost:8000", SEARCH_PROXY_ALL=True)]
+        with patch.object(server, "run_fetch", side_effect=fetch) as backend:
+            for settings in variants + [base]:
+                with patch.object(config, "_SETTINGS", settings):
+                    server._fetch_cache_clear()
+                    reply = await server.web_fetch("https://example.org/isolated")
+            self.assertEqual(backend.await_count, 3)
+            self.assertIn("共享缓存命中", reply)
+
+    async def test_free_auto_reuse_does_not_extend_entry_expiry(self):
+        url = "https://example.org/expiring"
+
+        async def fetch(name, address, anonymous):
+            return FetchResult(name, address, content="anonymous " * 50, auth="anon")
+
+        with (patch.object(config, "_SETTINGS", replace(config.get_settings(), SEARCH_NO_ACCOUNT_KEYS=False)),
+              config.use_settings(SHARED_CACHE=True, USAGE_LOG=False, SEARCH_MODE="auto"),
+              patch.object(server, "run_fetch", side_effect=fetch) as backend):
+            await server.web_fetch_batch([url], free_only=True)
+            server._fetch_cache_clear()
+            db = sqlite3.connect(self.home / "shared-cache.sqlite3")
+            self.addCleanup(db.close)
+            expiry, = db.execute("SELECT expires FROM entries").fetchone()
+            self.assertIn("共享缓存命中", await server.web_fetch(url))
+            self.assertEqual(db.execute("SELECT expires FROM entries").fetchone(), (expiry,))
+            with db:
+                db.execute("UPDATE entries SET expires=0")
+            server._fetch_cache_clear()
+            self.assertNotIn("共享缓存命中", await server.web_fetch(url))
+            self.assertEqual(backend.await_count, 2)
+
+    async def test_concurrent_modes_only_share_completed_anonymous_data(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+        waiting = asyncio.Event()
+        original_claim = shared._claim
+        calls = []
+
+        async def observe_claim(*args):
+            result = await original_claim(*args)
+            if result[0] == "wait":
+                waiting.set()
+            return result
+
+        async def fetch(name, url, anonymous):
+            calls.append(name)
+            started.set()
+            await finish.wait()
+            return FetchResult(name, url, content="anonymous " * 50, auth="anon")
+
+        url = "https://example.org/reuse"
+        with (patch.object(config, "_SETTINGS", replace(config.get_settings(), SEARCH_NO_ACCOUNT_KEYS=False)),
+              config.use_settings(SHARED_CACHE=True, USAGE_LOG=False, SEARCH_MODE="auto"),
+              patch.object(shared, "_claim", observe_claim),
+              patch.object(server, "run_fetch", fetch)):
+            leader = asyncio.create_task(server.web_fetch(url))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                follow = asyncio.create_task(server.web_fetch_batch([url], free_only=True))
+                await asyncio.wait_for(waiting.wait(), 3)
+            finally:
+                finish.set()
+            await leader
+            self.assertIn("共享缓存命中", await follow)
+            self.assertEqual(len(calls), 1)
+
+    async def test_keyed_page_never_crosses_modes_when_disk_keys_match(self):
+        async def fetch(name, url, anonymous):
+            return FetchResult(name, url, content=("public " if anonymous else "private ") * 50,
+                               auth="anon" if anonymous else "key")
+
+        with (patch.object(config, "_SETTINGS", replace(config.get_settings(), SEARCH_NO_ACCOUNT_KEYS=False)),
+              patch.object(server, "run_fetch", fetch),
+              patch.object(server, "fetch_chain", side_effect=lambda: [
+                  ("parallel", config.get_settings().SEARCH_MODE == "free")]),
+              config.use_settings(SHARED_CACHE=True, USAGE_LOG=False, SEARCH_MODE="auto")):
+            url = "https://example.org/account-document"
+            self.assertIn("private", await server.web_fetch(url))
+            server._fetch_cache_clear()
+            batch = await server.web_fetch_batch([url], free_only=True)
+            self.assertIn("public", batch)
+            self.assertNotIn("private", batch)
+            self.assertNotIn(b"private", (self.home / "shared-cache.sqlite3").read_bytes())
+
     def test_environment_proxy_is_part_of_the_cache_scope(self):
         with config.use_settings(USE_SYSTEM_PROXY=True):
             with patch.dict(os.environ, HTTPS_PROXY="http://127.0.0.1:8001"):
@@ -250,11 +445,17 @@ async def source(names,*args,**kwargs):
     return rows,{},[providers.CallRecord(k,ok=True,anon_sent=True,results=v,count=len(v)) for k,v in rows.items()]
 async def main():
     with patch.object(server,'run_search',source):
+        if sys.argv[2]=='two':
+            from dataclasses import replace
+            config._SETTINGS=replace(config.get_settings(),revision=3,USAGE_LOG=True,
+                                      EARLY_RETURN_MS=77, SEARCH_MODE='auto')
         Path(sys.argv[2]).touch()
         for _ in range(150):
             if Path('one').exists() and Path('two').exists():break
             await asyncio.sleep(.04)
-        text=await server.web_search('Python',search_mode='free')
+        options = (dict(search_mode="auto",region="global") if sys.argv[2]=='two'
+                   else dict(search_mode="free",region="domestic"))
+        text=await server.web_search('Python',**options)
         assert 'example.org' in text
         print('hit' if '共享缓存' in text else 'miss')
 asyncio.run(main())
@@ -263,6 +464,7 @@ asyncio.run(main())
             "PATH", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
         env.update(AGGREGATE_SEARCH_PROFILE="isolated", AGGREGATE_SEARCH_HOME=str(self.home),
                    SHARED_CACHE="true", SEARCH_NO_ACCOUNT_KEYS="true", USAGE_LOG="false")
+        env['SEARCH_MODE']='free'
         processes = [subprocess.Popen([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(root), tag],
                                       env=env, cwd=self.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for tag in ("one", "two")]

@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **开发版 0.6.5，尚未发布。** GitHub Raw 临时失败时可通过官方 Contents API 匿名补救，支持文件级缓存、滚动额度控制和 `usage 7 --github` 诊断。保留[升级预检、独立安装与回滚](docs/upgrade.md)，并包含 0.6.1 的[版本提醒、实例检查和开发隔离](docs/development.md)。默认仍为 stdio，四个 MCP 工具的参数保持兼容。下方 GitHub 标签安装命令对应已发布的 v0.6.4。
+> **当前正式版为 [v0.6.5](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.5)**。下方标签安装命令使用该版本。0.6.6 预发布源码改进共享缓存和客户端识别，新增可选的 GitHub REST 认证和 PR 正文读取。默认仍为 stdio，四个 MCP 工具参数保持兼容。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -88,14 +88,14 @@
 首次安装可直接使用 GitHub 上的固定版本标签。
 
 ```bash
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'
 uv tool update-shell
 ```
 
 > **Windows / 新装 `uv` 防坑提示**：首次用 `uv tool install` 安装工具时，末尾常提示 `` `C:\Users\...\.local\bin` is not on your PATH ``，此时直接在当前窗口运行 `aggregate-search` 会报“无法将‘aggregate-search’项识别为 cmdlet…”。执行一次上面的 `uv tool update-shell`，然后**关掉并重新打开终端窗口**（已打开的旧窗口和桌面客户端不会自动刷新 `PATH`），再验证版本：
 
 ```bash
-aggregate-search --version          # 显示 aggregate-search 0.6.4
+aggregate-search --version          # 显示 aggregate-search 0.6.5
 ```
 
 如果还需要本地开发，请使用独立的项目虚拟环境，避免将全局工具链接到正在编辑的目录。按[开发与生产隔离指南](docs/development.md)初始化开发副本。
@@ -137,7 +137,7 @@ aggregate-search search "MCP 是什么" --mode free  # 真实匿名搜索
 |---|---|
 | 更新到当前目录的源码版 | `uv tool install --force --reinstall .` |
 | 保持本地可编辑安装 | `uv tool install --force --reinstall --editable .` |
-| 升级到 v0.6.4 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4'` |
+| 升级到 v0.6.5 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'` |
 
 升级后用 `aggregate-search fetch-batch --help` 确认命令存在，再重连客户端。若已是可编辑安装且依赖没有变化，只需重连。如需额外的 token 计数依赖，参见[使用指南](docs/usage-guide.md)。
 
@@ -213,14 +213,14 @@ where.exe aggregate-search # Windows PowerShell/CMD，例如 C:\Users\你\.local
 which aggregate-search     # macOS / Linux，例如 /Users/你/.local/bin/aggregate-search
 ```
 
-### 用 uvx 临时启动 v0.6.4
+### 用 uvx 临时启动 v0.6.5
 
 ```json
 {
   "mcpServers": {
     "aggregate-search": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.4", "aggregate-search"]
+      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5", "aggregate-search"]
     }
   }
 }
@@ -395,7 +395,8 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 - **分段续读与缓存边界**：单页展示上限 `FETCH_MAX_CHARS=20000`，单文档缓存及上游抓取上限 `FETCH_CACHE_MAX_CHARS=100000`（两项均支持热加载）。位置按缓存中已脱敏文本的 Python 字符计数（中英文一致），输出给出半开区间 `[start, end)` 和下一页 `start_index`。缓存最多保留 64 篇 / 总正文 400 万字符，默认有效期 `300` 秒；**只有命中仍在有效期内且满足当前账号策略的缓存时，翻页才不发额外 HTTP 请求**（过期、淘汰或配置变化后重新抓取，原文位置可能变化）。
 - **聚焦定位（`focus`）**：支持中文词汇、英文词与纯数字/版本号（如 `0.5.3`、`429`）。定位时保留 `start_index` 之前的 Markdown 章节标题上下文，超长段落按 80 字符重叠切分并去重合并，围绕命中关键词保留上下文，且跨边界按全文完整数字校验（不会把 `1429` 拆成 `429`）。未命中时退回从 `start_index` 起顺序输出。
-- **GitHub 仓库首页直取**：抓取标准 HTTPS 仓库首页（如 `https://github.com/owner/repo` 或 `.git` 结尾）且未指定 `provider` 时，优先从 `raw.githubusercontent.com` 的 `HEAD` 分支匿名直取 README（依次尝试 `README.md`、`readme.md`、`README.rst`、`README`、`README.MD`），保留原始链接。支持公开 Raw 文件、`/blob/` 及 `#L2-L8` 行号片段，使用匿名 GitHub API 读取公开 Issue 与 Release 正文。直取限制为 2 MB，不跟随重定向。开发版遇到临时故障可调用 GitHub 官方 Contents 或 README API 补救。若仍无法直取，会按原策略尝试普通后端。直取确认文件为二进制、超限或行号范围为空时停止。行号链接回退时会提示范围未核实，不缓存该回退结果。
+- **GitHub 仓库首页直取**：抓取标准 HTTPS 仓库首页（如 `https://github.com/owner/repo` 或 `.git` 结尾）且未指定 `provider` 时，优先从 `raw.githubusercontent.com` 的 `HEAD` 分支匿名直取 README（依次尝试 `README.md`、`readme.md`、`README.rst`、`README`、`README.MD`），保留原始链接。支持公开 Raw 文件、`/blob/` 及 `#L2-L8` 行号片段，默认通过匿名 GitHub API 读取公开 Issue 与 Release 正文。直取限制为 2 MB，不跟随重定向。遇到临时故障可调用 GitHub 官方 Contents 或 README API 补救。未认证的直取失败后，会按原策略尝试普通后端。直取确认文件为二进制、超限或行号范围为空时停止。行号链接回退时会提示范围未核实，不缓存该回退结果。
+- **0.6.6 的 GitHub 扩展**。支持 `/pull/<编号>` 的标题与正文，以及 `@types`、含 `%20` 空格或 UTF-8 编码字符的文件路径。可选 `GITHUB_TOKEN` 仅用于 `https://api.github.com` 的 GET 请求，建议只授予公开仓库只读权限。请特别留意启动进程是否已继承该变量。详见[使用指南](docs/usage-guide.md)。
 - **匿名优先回退链**：
 
 1. `WEB_FETCH_PROVIDER` 指定的后端（如果你设置了）
@@ -458,7 +459,7 @@ MONTHLY_LIMITS=volcengine:450
 0.6.4 的 `usage.jsonl` 默认只记录统计信息，省略查询词、网址和原始错误信息。批量请求逐页记录，并额外写入一条批次汇总。历史文件保持原样。
 
 ```bash
-aggregate-search usage 7 --github   # 0.6.5 开发版，查看 GitHub 直取、失败、重试、缓存及 API 额度
+aggregate-search usage 7 --github   # 查看 GitHub 直取、失败、重试、缓存及 API 额度
 aggregate-search usage 7 --clients --batches
 aggregate-search usage 7 --providers --failures
 aggregate-search usage 7 --json
@@ -495,7 +496,7 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 | `aggregate-search fetch URL [后端] [--start-index N] [--focus 关键词]` | 抓网页正文，支持按字符位置续读与关键词聚焦（`--start-index` 为负数时退出码为 `2`） |
 | `aggregate-search fetch-batch URL1 URL2 [--provider 后端] [--focus 关键词] [--free-only]` | 并行读多页，逐项返回结果 |
 | `aggregate-search check [关键词]` | 发送真实请求逐家诊断；带 key 的请求会计入用量，开启 `SEARCH_NO_ACCOUNT_KEYS=true` 后只测匿名通道 |
-| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天。0.6.4 支持 `--clients`、`--providers`、`--batches`、`--failures` 和 `--json` |
+| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天。支持 `--clients`、`--providers`、`--batches`、`--failures`、`--github` 和 `--json` |
 | `aggregate-search selftest` | 离线自测，不联网，不读也不改你的配置 |
 
 例如，搜索最近 30 天的指定站点（`--domains` 用逗号隔开），或聚焦抓取某个仓库：
@@ -604,12 +605,13 @@ Perplexity 默认**不参与自动补搜**（它每次搜索是一次大模型�
 | `FETCH_HOST_LIMIT` | `2` | 同批同一主机并发上限 |
 | `FETCH_ATTEMPT_TIMEOUT` | `10` | 单次抓取后端时限，单位秒 |
 | `EARLY_RETURN_MS` | `650` | 简单查询至少两家给出充分证据后再等待的毫秒数。0 禁用 |
-| `SHARED_CACHE` | `false` | 允许同一配置目录的进程在 SQLite 共享部分匿名结果，详见[使用指南](docs/usage-guide.md) |
+| `SHARED_CACHE` | `false` | 启用本地 SQLite 匿名缓存。0.6.6 允许 `free` 和 `auto` 复用达标的匿名首轮搜索和匿名网页正文，保留版本、配置目录、硬锁和网络隔离。详见[使用指南](docs/usage-guide.md) |
 | `SEARCH_CACHE_TTL` | `60` | 匿名共享搜索缓存秒数，0 禁用 |
 | `USAGE_LOG_DETAILS` | `false` | 显式开启才记录脱敏后的查询、网址路径和错误详情 |
 | `FETCH_BATCH_KEYED_LIMIT` | `2` | 整批最多预占的账号次数，设为 0 则只走匿名 |
 | `FETCH_CACHE_TTL` | `300` | 普通网页、Issue、Release 缓存秒数，0 关闭全部网页缓存 |
-| `GITHUB_API_HOURLY_LIMIT` | `40` | 同一配置目录最近 3600 秒的匿名 REST 预占上限。0 关闭 REST，保留 Raw |
+| `GITHUB_TOKEN` | 空 | 0.6.6 可选。仅用于 GitHub REST，Raw 永远匿名。服务端硬锁、免费模式、仅免费批次及开发隔离时禁用 |
+| `GITHUB_API_HOURLY_LIMIT` | `40` | 同一配置目录最近 3600 秒的匿名 REST 预占上限。0 关闭匿名 REST，保留 Raw |
 | `GITHUB_API_RESERVE` | `10` | 估计剩余次数达到或低于此数时停止 REST 预占 |
 | `GITHUB_BATCH_RESCUES` | `3` | 每批 Contents / README 补救次数上限，范围 0 到 8 |
 | `GITHUB_BRANCH_TTL` | `600` | 普通分支与仓库首页 README 缓存秒数 |
@@ -787,7 +789,7 @@ aggregate_search/
   upgrade.py        可选的版本预检、并排安装、切换与回滚
   budget.py         完整响应的 UTF-8 字节和可选 token 预算
   reading.py        长文分段、聚焦阅读与 GitHub 链接解析
-  github_fetch.py   GitHub 匿名直取、故障恢复、原文缓存与行号截取
+  github_fetch.py   GitHub 直取、故障恢复、原文缓存与行号截取
   github_budget.py  GitHub 匿名 REST 的跨进程额度与批次上限
   excerpts.py       共享摘录预算三段式分配与差异片段合并
   selftest.py       离线自测
@@ -873,7 +875,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.5 开发版的变化、升级说明及历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.6 预发布版的变化、升级说明及历史版本。
 
 ## 许可
 

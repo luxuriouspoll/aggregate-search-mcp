@@ -5,7 +5,7 @@ from functools import partial
 import math
 from operator import itemgetter
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .providers.base import FetchResult, _DIGIT_PUNCTUATION, _NUMERIC_TOKEN, numeric_terms
 from .quality import _query_terms
@@ -166,8 +166,33 @@ def github_repository(url: str) -> tuple[str, str] | None:
     return None
 
 
+def _github_segment(raw):
+    """Decode once, validate each segment, then canonicalize for a URL path."""
+    if not raw or re.search(r"%(?![0-9A-Fa-f]{2})", raw):
+        raise ValueError("invalid escape or empty path segment")
+    value = unquote(raw, errors="strict")
+    if (value in ("", ".", "..") or re.search(r"[/\\\x00-\x1f\x7f-\x9f]|%[0-9A-Fa-f]{2}", value)):
+        raise ValueError("invalid GitHub path segment")
+    return quote(value, safe="@+")
+
+
+def validate_github_path(url, target):
+    """Reject unsafe file paths before they can reach a fallback provider."""
+    if target.hostname not in ("github.com", "raw.githubusercontent.com"):
+        return
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
+        raise ValueError("control character in GitHub URL")
+    parts = target.path.removeprefix("/").split("/")
+    if target.hostname == "github.com" and parts[-1] == "" and parts[2:3] != ["blob"]:
+        parts.pop()  # Repository and directory links may end with a slash.
+    for part in parts:
+        _github_segment(part)
+
+
 def github_targets(url):
     """Return fixed-host requests only. Never forward credentials, queries or redirects."""
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
+        return None
     repo = github_repository(url)
     if repo:
         base = f"https://raw.githubusercontent.com/{repo[0]}/{repo[1]}/HEAD/"
@@ -180,18 +205,22 @@ def github_targets(url):
             return None
     except ValueError:
         return None
-    pieces = u.path.strip("/").split("/")
-    if len(pieces) < 4 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", pieces[0]):
+    pieces = u.path.removeprefix("/").split("/")
+    if (len(pieces) < 4 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", pieces[0])
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", pieces[1]) or pieces[1] in (".", "..")):
         return None
-    if any(p in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.+-]+", p) for p in pieces):
+    try:
+        tail = [_github_segment(p) for p in pieces[2:]]
+    except ValueError:
         return None
     project = "/".join(pieces[:2])
-    tail = pieces[2:]
     if u.hostname == "github.com":
         if tail[0] == "blob" and len(tail) >= 3:
             tail = tail[1:]
-        elif (not u.fragment and (re.fullmatch(r"issues/[0-9]+", "/".join(tail))
+        elif ("#" not in url and "?" not in url and (re.fullmatch(r"(?:issues|pull)/[0-9]+", "/".join(tail))
               or re.fullmatch(r"releases/(latest|tag/[^/]+)", "/".join(tail)))):
+            if tail[0] == "pull":
+                tail[0] = "pulls"
             endpoint = "/".join(tail).replace("releases/tag/", "releases/tags/")
             return [f"https://api.github.com/repos/{project}/{endpoint}"], project, None, True
         else:

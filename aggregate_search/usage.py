@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 from . import config, store
 from .config import USAGE_LOG_FILE, ensure_home, log
+from .runtime_info import CLIENTS as _CLIENTS
 
 # 匿名调用没有 key，统一记在这个桶里：只统计，不设上限
 ANON = "anon"
@@ -99,7 +100,6 @@ def now_iso() -> str:
 
 
 _BATCH = ContextVar("batch_info", default=None)
-_CLIENTS = ("antigravity", "codex", "claude", "cursor", "zcode", "deepseek", "cline", "vscode")
 
 
 def _client():
@@ -112,7 +112,8 @@ def _client():
     except (LookupError, RuntimeError, ValueError, AttributeError, TypeError):
         name = ""
     # Never record raw client names, executable paths, or host-supplied identifiers.
-    return next((c for c in _CLIENTS if c in name), "other")
+    fallback = runtime_info.client_host(runtime_info.HOST)
+    return next((c for c in _CLIENTS if c in name), fallback)
 
 
 @contextmanager
@@ -351,6 +352,8 @@ def _github_metrics(stats, event):
         else:
             stats[channel + "_requests"] += 1
             stats[channel + "_ok"] += int(item.get("ok") is True)
+            if channel in ("contents", "metadata"):
+                stats["token_requests" if item.get("auth") == "key" else "anonymous_api_requests"] += 1
         if item.get("retry"):
             stats["retries"] += 1
         status = item.get("status")
@@ -359,7 +362,7 @@ def _github_metrics(stats, event):
         reason = item.get("code")
         if reason in ("max_conn", "cooldown", "timeout", "network", "oversize", "binary", "empty",
                       "invalid_text", "hour_limit", "batch_limit", "ledger_error", "reserve",
-                      "api_cooling", "range_empty", "ambiguous_ref", "deadline"):
+                      "api_cooling", "range_empty", "ambiguous_ref", "deadline", "token_revoked", "token_failed"):
             # "reserve" in the ledger snapshot is a configured floor, not an event count.
             stats["reserve_skips" if reason == "reserve" else reason] += 1
 
@@ -451,13 +454,15 @@ def report(days=7):
 def format_report(data, sections):
     lines = [f"近 {data['days']} 天 · 抓取按网址计数，失败分类包含已回退和跳过的尝试"]
     labels = {"clients": "客户端", "providers": "厂商", "failures": "失败与跳过", "batches": "批次",
-              "github": "GitHub 直取与匿名 API（额度为当前估计）"}
+              "github": "GitHub 直取与 API（匿名额度为当前估计）"}
     for key in sections:
         lines.append(f"\n[{labels[key]}]")
         if key == "github":
+            from .github_budget import token_status
             g = data[key]
+            lines.append(token_status(g["token_configured"], g["token_enabled"]))
             for channel, label in (("raw", "Raw"), ("contents", "Contents / README 补救"),
-                                   ("metadata", "Issue / Release")):
+                                   ("metadata", "Issue / PR / Release")):
                 ratio = g.get(channel + "_success_pct")
                 if ratio is None:
                     lines.append(f"{label} 暂无请求")
@@ -468,14 +473,16 @@ def format_report(data, sections):
                          f"（{g.get('cache_hit_pct', 0)}%），重试 {g.get('retries', 0)}，"
                          f"第三方回退 {g.get('fallback_pages', 0)}，最终失败 {g.get('failed_pages', 0)}")
             used = g["used_hour"] if g["used_hour"] is not None else "不可用"
-            lines.append(f"最近一小时本地预占 {used}/{g['hourly_limit']}，"
+            lines.append(f"REST 请求：匿名 {g.get('anonymous_api_requests', 0)} 次，"
+                         f"Token {g.get('token_requests', 0)} 次")
+            lines.append(f"匿名 API 最近一小时本地预占 {used}/{g['hourly_limit']}，"
                          f"上游剩余估计 {remaining}，预留 {g['reserve']}，暂停 {g['pause_seconds']} 秒")
             if g.get("reserve_skips"):
                 lines.append(f"因预留额度跳过 {g['reserve_skips']} 次")
             if g["reset_at"]:
                 lines.append(f"上游窗口重置时间 {datetime.fromtimestamp(g['reset_at']).astimezone().isoformat()}")
             for name, count in sorted(g.items()):
-                if name not in ("used_hour", "hourly_limit", "remaining", "reserve", "reset_at", "pause_seconds",
+                if name not in ("token_configured", "token_enabled", "used_hour", "hourly_limit", "remaining", "reserve", "reset_at", "pause_seconds",
                                 "pages", "direct_pages", "fallback_pages", "fallback_ok", "failed_pages",
                                 "cache_hits", "retries", "reserve_skips") and not name.endswith(("_requests", "_ok", "_pct")):
                     lines.append(f"{name}  {count}")

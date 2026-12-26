@@ -513,6 +513,7 @@ class RuntimeSettings:
 
     revision: int
     API_KEYS: Mapping[str, tuple[str, ...]] = field(repr=False)
+    GITHUB_TOKEN: str = field(repr=False)
     SEARXNG_BASE_URL: str
     FIRECRAWL_BASE_URL: str
     EXA_SEARCH_TYPE: str
@@ -586,6 +587,8 @@ class RuntimeSettings:
     @cached_property
     def secrets(self) -> tuple[str, ...]:
         secrets = {key for keys in self.API_KEYS.values() for key in keys}
+        if self.GITHUB_TOKEN:
+            secrets.add(self.GITHUB_TOKEN)
         if MCP_HTTP_TOKEN:
             secrets.add(MCP_HTTP_TOKEN)
         return tuple(sorted(secrets, key=len, reverse=True))
@@ -629,6 +632,7 @@ def _build_settings(
     return RuntimeSettings(
         revision=revision,
         API_KEYS=MappingProxyType({name: _keys_for(name, dotenv, json_keys) for name in _KEY_ENV_NAMES}),
+        GITHUB_TOKEN="" if DEVELOPMENT else text("GITHUB_TOKEN"),
         SEARXNG_BASE_URL=text("SEARXNG_BASE_URL").rstrip("/"),
         FIRECRAWL_BASE_URL=text("FIRECRAWL_BASE_URL", "https://api.firecrawl.dev").rstrip("/"),
         EXA_SEARCH_TYPE=exa_type,
@@ -807,6 +811,15 @@ def force_anonymous() -> bool:
     """服务端硬锁。已在途的请求可以结束，但不能在硬锁开启后重试账号 key。"""
     return (DEVELOPMENT or _ENV_SIGNATURE is None or _SETTINGS.SEARCH_NO_ACCOUNT_KEYS
             or get_settings().SEARCH_NO_ACCOUNT_KEYS)
+
+
+def github_token() -> str:
+    """Only GitHub REST can use this credential. Fail closed on revocation or a new lock."""
+    request, live = get_settings(), get_live_settings()
+    if (force_anonymous() or request.SEARCH_MODE == "free" or live.SEARCH_MODE == "free"
+            or (live.revision != request.revision and request.GITHUB_TOKEN != live.GITHUB_TOKEN)):
+        return ""
+    return request.GITHUB_TOKEN
 
 
 def redaction_secrets() -> tuple[str, ...]:

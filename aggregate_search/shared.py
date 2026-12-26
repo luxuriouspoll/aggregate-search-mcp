@@ -12,12 +12,25 @@ import sqlite3
 from threading import Lock
 import time
 import uuid
+from urllib.parse import unquote
 
 from . import config, __version__
 
 _INFLIGHT = {}
 _WRITERS = {"shared-cache.sqlite3": Lock(), "github-budget.sqlite3": Lock()}
 _MAX_PAYLOAD = 512_000
+_CLOUD_SIGNATURE = re.compile(r"x-(?:amz|goog)-signature\s*=", re.I)
+_DISK_FIELDS = (
+    "SEARCH_PROXY", "SEARCH_PROXY_ALL", "PROXY_PROVIDERS", "USE_SYSTEM_PROXY",
+    "SEARXNG_BASE_URL", "FIRECRAWL_BASE_URL", "FREE_PROVIDERS", "ENABLE_KEYLESS",
+    "NEAR_DEDUP", "SEARCH_TIMEOUT", "FETCH_CACHE_MAX_CHARS", "FETCH_ATTEMPT_TIMEOUT",
+    "FETCH_PREFERRED", "FETCH_MIN_CHARS",
+)
+_TTL_FIELDS = {
+    "round": ("SEARCH_CACHE_TTL",),
+    "page": ("FETCH_CACHE_TTL",),
+    "github": ("FETCH_CACHE_TTL", "GITHUB_BRANCH_TTL", "GITHUB_TAG_TTL", "GITHUB_COMMIT_TTL"),
+}
 _SENSITIVE = re.compile(r"(?:[?&#]|\\u0026)(?:access_token|token|signature|sig|api[_-]?key|"
                         r"x-amz-signature|x-goog-signature|auth|password)=", re.I)
 
@@ -28,26 +41,61 @@ def _allowed():
     return current.SHARED_CACHE and current.revision == live.revision
 
 
+def _safe_value(value, *, prose=False):
+    if isinstance(value, dict):
+        if value.get("auth") == "key":
+            return False
+        return all(not config.contains_credential(k) and
+                   _safe_value(v, prose=k in {"content", "snippet", "title"})
+                   for k, v in value.items())
+    if isinstance(value, list):
+        return all(_safe_value(v) for v in value)
+    if not isinstance(value, str):
+        return True
+    decoded = unquote(value) if "%" in value else value
+    if _CLOUD_SIGNATURE.search(decoded) or config.contains_credential(value):
+        return False
+    # Only known text fields may include generic query parameter examples.
+    return prose or not _SENSITIVE.search(decoded)
+
+
 def _safe(payload):
-    return (isinstance(payload, str) and len(payload.encode("utf8")) <= _MAX_PAYLOAD
-            and not _SENSITIVE.search(payload) and not config.contains_credential(payload))
+    if (not isinstance(payload, str) or len(payload.encode("utf8")) > _MAX_PAYLOAD
+            or config.contains_credential(payload) or _CLOUD_SIGNATURE.search(payload)):
+        return False
+    try:
+        return _safe_value(json.loads(payload))
+    except (ValueError, RecursionError):
+        return False
 
 
-def identity(kind, *args):
+def _identity(kind, args, names):
     s = config.get_settings()
-    # Include routing, hard lock and config revision. Only the digest reaches SQLite.
-    values = [(f.name, sorted(v) if isinstance(v, frozenset) else v)
-              for f in fields(s) for v in (getattr(s, f.name),)]
-    # GitHub direct reads are always anonymous, including REST. The regular page
-    # cache still distinguishes modes when a keyed request would be possible.
-    if kind == "github" or (kind == "page" and (s.SEARCH_MODE == "free" or config.force_anonymous())):
-        values = [(name, val) for name, val in values if name != "SEARCH_MODE"]
+    values = [(name, sorted(v) if isinstance(v, frozenset) else v)
+              for name in names for v in (getattr(s, name),)]
     proxies = ()
     if s.USE_SYSTEM_PROXY:
         proxies = sorted((k, v) for k, v in os.environ.items()
                          if k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
     raw = repr((__version__, kind, config.CONFIG_DIR, config.force_anonymous(), proxies, values, args))
     return sha256(raw.encode("utf8", "surrogatepass")).hexdigest()
+
+
+def identity(kind, *args):
+    """In-flight work includes revision, credentials, request policy and rendering."""
+    s = config.get_settings()
+    # Without a usable Token a free batch and a single GitHub read may share
+    # anonymous work. Keep different modes apart whenever REST could use auth.
+    anonymous = config.force_anonymous()
+    same_mode = ((kind == "github" and (anonymous or not s.GITHUB_TOKEN))
+                 or (kind == "page" and (anonymous or s.SEARCH_MODE == "free")))
+    names = (f.name for f in fields(s) if not same_mode or f.name != "SEARCH_MODE")
+    return _identity(kind, args, names)
+
+
+def disk_identity(kind, *args):
+    """Only anonymous source data is eligible. Local revision and display settings can vary."""
+    return _identity(kind, args, _DISK_FIELDS + _TTL_FIELDS.get(kind, ()))
 
 
 async def once(key, work, deadline):
