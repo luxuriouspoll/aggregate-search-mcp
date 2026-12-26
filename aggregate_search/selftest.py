@@ -1027,10 +1027,14 @@ async def t_status_safe_history():
     from . import config, server, usage
 
     key = _fake_key("recent")
-    usage.log_event({"tool": "web_search", "query": "x" * 50 + key, "calls": []})
+    marker = "x" * 50  # 让凭据跨过历史搜索预览的 60 字符截断点
+    usage.log_event({"tool": "web_search", "query": marker + key, "calls": []})
     with config.use_settings(API_KEYS={"exa": (key,)}):
         summary = await server.web_status(usage_days=7)
-        assert key[:10] not in summary and "x" * 50 + "***" in summary
+        assert key not in summary
+        # 沙盒路径也可能包含 selftest-f。只在这条搜索预览中核对截断处的完整输出。
+        previews = [line.partition(marker)[2] for line in summary.splitlines() if marker in line]
+        assert previews == ["***"]
         assert "聚合搜索状态" in await server.web_status(usage_days=10**12)
 
 
