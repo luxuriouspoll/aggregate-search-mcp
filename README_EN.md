@@ -11,12 +11,12 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
-**[v0.6.5](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.5) is the published release.** The installation commands use that tag. The 0.6.6 pre-release source adds optional GitHub REST authentication and pull request support. The default transport remains stdio.
+**[v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6) is the published release.** The installation commands use that tag. Version 0.6.6 adds optional GitHub REST authentication and pull request support. The default transport remains stdio.
 
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.5** from its Git tag.
+Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.6** from its Git tag.
 
 ```sh
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'
 ```
 
 For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. Version 0.6.1 adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
@@ -25,7 +25,7 @@ From 0.6.1, use `aggregate-search instances --json` to check registered services
 
 With a separate, unmarked 0.6.2 installation and uv, use `aggregate-search managed check 0.6.0` to inspect a published wheel. `managed upgrade VERSION` verifies the digest, installs into a fresh environment and runs offline tests before switching. Only clients explicitly configured with `managed run` (stdio) follow this selection after reconnecting. Use `managed status` to see both versions and `managed rollback` to revalidate and switch back. The first install has no rollback target. Settings, usage data and existing installs stay in place. For a version without a GitHub Release, pass `--wheel PATH --sha256 HEX` from a trusted build. See the [upgrade guide](docs/upgrade.md).
 
-Version 0.6.5 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.5` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
+Version 0.6.6 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.6` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 
 To replace an existing uv tool, stop its MCP processes first, especially on Windows. Add `--force --reinstall` after `uv tool install` in the chosen command. Keep the existing client entry, configuration and quota database. A client running a pinned `uvx` command will continue using that build until you change the entry.
 
@@ -130,7 +130,7 @@ aggregate-search fetch-batch 'https://docs.python.org/3/library/asyncio.html' 'h
 - On **long pages**, use `focus` to find relevant passages, including numbers and versions. For sequential reading, omit `focus` and pass the returned character offset as `start_index` or `--start-index`. A compatible in-process cache hit avoids another HTTP request. Defaults are 300 seconds, 64 documents, 100,000 characters per document and 4 million characters in total.
 - For **batch reads**, pass 1–8 URLs in the `urls` list to `web_fetch_batch`. The server reads each distinct URL once and reports results in input order. `provider` and `focus` apply to all pages. By default a batch starts with up to 3 requests and adjusts to a maximum of 5 (2 per host). Pages share a deadline, with time reserved for queued hosts. The default limit of 2 account reservations covers explicit backends and retries. A tighter limit takes effect for new reservations as soon as the server reloads it. Set `FETCH_BATCH_CONCURRENCY` (1–8) and `FETCH_BATCH_KEYED_LIMIT` to adjust them. A limit of 0 or `free_only=true` forces anonymous reads. Continue individual pages with `web_fetch`.
 
-### Changes in the 0.6.6 pre-release
+### Changes in 0.6.6
 
 Use `/pull/<number>` without a query or fragment to read a pull request title and body. Raw and Blob links accept `@types`, percent-encoded spaces and UTF-8 paths. Encoded traversal and separators are rejected.
 

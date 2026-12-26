@@ -1,12 +1,12 @@
 # aggregate-search 使用指南
 
-> 安装示例使用已发布的 [v0.6.5](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.5)。标为 0.6.6 的新功能需要使用预发布源码。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
+> 安装示例使用已发布的 [v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6)。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
 
 第一次使用可从下方安装开始。已用旧版的用户可以保留 MCP 注册项、配置和本地用量记录，直接更新程序。完整参数见 [项目介绍](../README.md)。
 
-本指南涵盖 **v0.6.5** 及 0.6.6 预发布版，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+本指南涵盖 **v0.6.6**，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
 
-## 0.6.6 预发布版
+## 0.6.6
 
 **GitHub REST 认证可选**。默认匿名。需要认证时，可在启动进程的环境变量或服务私有配置文件中配置单个 `GITHUB_TOKEN`，优先采用非空环境变量。文件更新在下次调用时加载，环境变量更改后需重启对应服务。不要把令牌写入仓库、命令行或聊天。建议使用专门的、仅有公开仓库只读权限的令牌。服务无法替你收窄令牌本身的授权范围。若宿主已继承同名变量，启动后也可能使用该凭据。
 
@@ -30,7 +30,7 @@
 **分支名与行号**。Raw 读取保留完整路径。Contents API 需要把引用名与文件路径分开，带斜杠的分支名可能和子目录混淆。对多段路径，服务只对 `HEAD`、`main`、`master`、版本号形式的标签或完整提交号尝试 Contents 补救。其他多段路径会跳过这一步，报告中可查看 `ambiguous_ref`。精确引用推荐使用完整的 40 位提交号。行号按源文件换行计算，超过文件末尾会标明实际行数。普通后端回退时，即使响应预算很小，也会在返回摘录时保留行号未核实提示。
 
 ```powershell
-aggregate-search fetch-batch --free-only 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.5/aggregate_search/__init__.py#L1-L3' 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.5/aggregate_search/__init__.py#L7'
+aggregate-search fetch-batch --free-only 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.6/aggregate_search/__init__.py#L1-L3' 'https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.6/aggregate_search/__init__.py#L7'
 aggregate-search usage 7 --github
 aggregate-search usage 7 --github --json
 ```
@@ -77,12 +77,12 @@ aggregate-search usage 7 --json
 |---|---|
 | 首次安装本地源码 | `uv tool install .` |
 | 用本地源码更新已有 uv 工具 | `uv tool install --force --reinstall .` |
-| 首次安装 v0.6.5 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'` |
-| 将已有 uv 工具更新到 v0.6.5 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'` |
+| 首次安装 v0.6.6 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
+| 将已有 uv 工具更新到 v0.6.6 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
 
 首次使用 `uv tool` 时，运行 `uv tool update-shell`，然后**新开终端**，让 `PATH` 生效。若原来用 pipx 或独立虚拟环境管理程序，建议继续用原工具更新，避免多个入口指向不同版本。
 
-在新终端中完成本地检查。标签安装应显示 `0.6.5`，源码安装应与所选提交的版本一致。
+在新终端中完成本地检查。标签安装应显示 `0.6.6`，源码安装应与所选提交的版本一致。
 
 ```powershell
 aggregate-search --version
@@ -248,7 +248,7 @@ uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktok
 | 现象 | 建议操作 |
 |---|---|
 | 终端或客户端找不到命令 | 运行 `uv tool update-shell`，重新打开终端和客户端。仍有问题时用 `where.exe aggregate-search` 或 `command -v aggregate-search` 查看实际入口 |
-| 升级后仍显示 0.5.4 | 确认已安装 v0.6.5，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
+| 升级后仍显示 0.5.4 | 确认已安装 v0.6.6，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
 | Windows 报拒绝访问（os error 5） | 先停掉仍占用可执行文件的 MCP 进程，再重跑所选安装命令 |
 | 超时、限流或无结果 | 先查看 `web_status` 中的代理、网络暂停、匿名冷却和本地限额，再用 `--mode free` 单独试查。**`check` 会发出真实请求**，未开硬锁时可能消耗多个账号的额度 |
 | GitHub README 直取超时 | 如已设置 `SEARCH_PROXY`，可在 `PROXY_PROVIDERS` 原有名单中追加 `github`。其他通道默认跟随系统代理 |

@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **当前正式版为 [v0.6.5](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.5)**。下方标签安装命令使用该版本。0.6.6 预发布源码改进共享缓存和客户端识别，新增可选的 GitHub REST 认证和 PR 正文读取。默认仍为 stdio，四个 MCP 工具参数保持兼容。
+> **当前正式版为 [v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6)**。下方标签安装命令使用该版本。0.6.6 改进共享缓存和客户端识别，新增可选的 GitHub REST 认证和 PR 正文读取。默认仍为 stdio，四个 MCP 工具参数保持兼容。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -88,14 +88,14 @@
 首次安装可直接使用 GitHub 上的固定版本标签。
 
 ```bash
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'
 uv tool update-shell
 ```
 
 > **Windows / 新装 `uv` 防坑提示**：首次用 `uv tool install` 安装工具时，末尾常提示 `` `C:\Users\...\.local\bin` is not on your PATH ``，此时直接在当前窗口运行 `aggregate-search` 会报“无法将‘aggregate-search’项识别为 cmdlet…”。执行一次上面的 `uv tool update-shell`，然后**关掉并重新打开终端窗口**（已打开的旧窗口和桌面客户端不会自动刷新 `PATH`），再验证版本：
 
 ```bash
-aggregate-search --version          # 显示 aggregate-search 0.6.5
+aggregate-search --version          # 显示 aggregate-search 0.6.6
 ```
 
 如果还需要本地开发，请使用独立的项目虚拟环境，避免将全局工具链接到正在编辑的目录。按[开发与生产隔离指南](docs/development.md)初始化开发副本。
@@ -137,7 +137,7 @@ aggregate-search search "MCP 是什么" --mode free  # 真实匿名搜索
 |---|---|
 | 更新到当前目录的源码版 | `uv tool install --force --reinstall .` |
 | 保持本地可编辑安装 | `uv tool install --force --reinstall --editable .` |
-| 升级到 v0.6.5 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5'` |
+| 升级到 v0.6.6 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
 
 升级后用 `aggregate-search fetch-batch --help` 确认命令存在，再重连客户端。若已是可编辑安装且依赖没有变化，只需重连。如需额外的 token 计数依赖，参见[使用指南](docs/usage-guide.md)。
 
@@ -213,14 +213,14 @@ where.exe aggregate-search # Windows PowerShell/CMD，例如 C:\Users\你\.local
 which aggregate-search     # macOS / Linux，例如 /Users/你/.local/bin/aggregate-search
 ```
 
-### 用 uvx 临时启动 v0.6.5
+### 用 uvx 临时启动 v0.6.6
 
 ```json
 {
   "mcpServers": {
     "aggregate-search": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.5", "aggregate-search"]
+      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6", "aggregate-search"]
     }
   }
 }
@@ -875,7 +875,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.6 预发布版的变化、升级说明及历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.6 的变化、升级说明及历史版本。
 
 ## 许可
 
