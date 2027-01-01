@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 import psutil
 
@@ -80,6 +82,7 @@ def _publish(transport: str) -> Path:
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
+    _schedule_cleanup(dest)
     return dest
 
 
@@ -111,7 +114,9 @@ def _read(path, match):
         return None
     data = json.loads(path.read_text(encoding="utf8"))
     pid, created = map(int, match.groups())
-    if (not isinstance(data, dict) or data.get("schema") != 1 or pid <= 0
+    if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1
+            or type(data.get("pid")) is not int or type(data.get("created_us")) is not int
+            or pid <= 0 or created <= 0
             or data.get("pid") != pid or data.get("created_us") != created
             or data.get("transport") not in ("stdio", "streamable-http")
             or data.get("installation") not in ("editable", "installed", "source", "other", "unknown")
@@ -122,6 +127,63 @@ def _read(path, match):
             or data.get("fingerprint") is not None and not _HASH.fullmatch(data["fingerprint"])):
         return None
     return data
+
+
+_RECORD_ERRORS = (OSError, ValueError, TypeError, OverflowError, RecursionError, RuntimeError, psutil.Error)
+_CLEANUP_THRESHOLD = 16
+_CLEANUP_LIMIT = 64
+
+
+def _file_id(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_record(path, match):
+    """Return a live registration, or remove a confirmed stale record. Fail closed on uncertainty."""
+    config.require_private_file(path)
+    before = _file_id(path)
+    data = _read(path, match)
+    if data is None:
+        raise ValueError("invalid instance record")
+    try:
+        proc = psutil.Process(data["pid"])
+        created = _created(proc)
+        if created <= 0:
+            raise ValueError("unknown process creation time")
+        if created == data["created_us"] and proc.status() != psutil.STATUS_ZOMBIE:
+            return data, proc
+    except psutil.NoSuchProcess:
+        pass
+    # The PID is gone or has been reused. Don't unlink a replacement or a linked file.
+    if path.parent != _directory() or before != _file_id(path):
+        raise OSError("registration changed during inspection")
+    config.require_private_file(path)
+    path.unlink()
+    return None
+
+
+def _clean_stale(paths):
+    for path in paths:
+        if match := _NAME.fullmatch(path.name):
+            try:
+                _check_record(path, match)
+            except _RECORD_ERRORS:
+                continue
+
+
+def _schedule_cleanup(current):
+    """Bound the startup scan. Never wait for other processes or their permissions."""
+    try:
+        with os.scandir(current.parent) as entries:
+            names = (entry.name for entry in entries if entry.name.endswith(".json"))
+            paths = [current.parent / name for name in islice(names, _CLEANUP_LIMIT + 1)
+                     if name != current.name]
+        if len(paths) >= _CLEANUP_THRESHOLD:
+            threading.Thread(target=_clean_stale, args=(paths[:_CLEANUP_LIMIT],),
+                             name="mcp-instance-cleanup", daemon=True).start()
+    except (OSError, RuntimeError):
+        pass
 
 
 def _registered_rows(report, disk):
@@ -136,20 +198,11 @@ def _registered_rows(report, disk):
         if not match:
             continue
         try:
-            data = _read(path, match)
-            if data is None:
-                report["skipped"] += 1
-                continue
-            try:
-                proc = psutil.Process(data["pid"])
-                alive = _created(proc) == data["created_us"] and proc.status() != psutil.STATUS_ZOMBIE
-            except psutil.NoSuchProcess:
-                alive = False
-            if not alive:
-                # A different process reusing that PID registers under a different filename.
-                path.unlink(missing_ok=True)
+            checked = _check_record(path, match)
+            if checked is None:
                 report["cleaned"] += 1
                 continue
+            data, proc = checked
             state = "other_source"
             if data["source_id"] == runtime_info.SOURCE_ID:
                 state = runtime_info.code_state(data["version"], data["fingerprint"], disk)
@@ -161,7 +214,7 @@ def _registered_rows(report, disk):
             row.update(state=state, registered=True, started=runtime_info.started_at(proc.create_time()))
             report["instances"].append(row)
             processes.append(proc)
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError, psutil.Error):
+        except _RECORD_ERRORS:
             report["skipped"] += 1
     return processes
 

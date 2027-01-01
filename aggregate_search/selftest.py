@@ -398,7 +398,9 @@ def _child_hard_no_account_keys() -> None:
         denied = await server.web_fetch(target, "exa")
         assert "只做匿名调用" in denied and not FAKES.fetch_calls, denied
         await server.web_fetch(target)
-        await server.web_fetch(target, "parallel")
+        assert "缓存命中" in await server.web_fetch(target, "parallel")
+        # Use a different URL to keep testing the actual explicit anonymous call.
+        await server.web_fetch(target + "/new", "parallel")
         assert (await providers.run_fetch("parallel", target, anonymous=False)).auth == "anon"
         try:
             await providers.run_fetch("exa", target, anonymous=False)
@@ -978,7 +980,9 @@ async def t_descriptions():
         assert mode in search, mode
     assert "web_status" in search and "web_status" in tools["web_fetch"].description
     assert {"region", "search_mode", "time_range", "domains"} <= tools["web_search"].inputSchema["properties"].keys()
-    assert "provider" in tools["web_fetch"].inputSchema["properties"]
+    single = tools["web_fetch"].inputSchema
+    assert set(single.get("required", [])) == {"url"}
+    assert "provider" in single["properties"] and single["properties"]["free_only"]["default"] is False
     assert "usage_days" in tools["web_status"].inputSchema["properties"]
 
 
@@ -4169,7 +4173,8 @@ def t_cli_fetch_reading():
             assert exc.code == 0
         else:
             raise AssertionError("CLI did not exit normally")
-    fetch.assert_awaited_once_with("https://example.com", "parallel", start_index=20000, focus="429")
+    fetch.assert_awaited_once_with("https://example.com", "parallel", start_index=20000, focus="429", free_only=False)
+    assert cli.build_parser().parse_args(["fetch", "https://example.com", "--free-only"]).free_only
     from contextlib import redirect_stderr
     with patch.object(server, "web_fetch", fetch), redirect_stderr(io.StringIO()):
         assert cli.cmd_fetch("https://example.com", "parallel", -1) == 2

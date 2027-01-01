@@ -9,7 +9,7 @@
 
 **免费优先的多源聚合联网搜索 MCP 服务**。通过标准 MCP 协议提供 21 家国内外搜索与网页抓取通道，供 Claude Code、Codex、DeepSeek Harness（dsh）、ZCode、Cursor、Cline 等客户端共用。
 
-> **当前正式版为 [v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6)**。下方标签安装命令使用该版本。0.6.6 改进共享缓存和客户端识别，新增可选的 GitHub REST 认证和 PR 正文读取。默认仍为 stdio，四个 MCP 工具参数保持兼容。
+> **当前正式版为 [v0.6.7](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.7)**。升级后请重连客户端，刷新单页抓取的 `free_only` 参数。默认仍为 stdio，原有调用方式保持兼容。
 
 [快速开始](#快速开始) · [新手与升级指南](docs/usage-guide.md) · [接入客户端](#接入-mcp-客户端) · [支持厂商](#厂商注册地址) · [版本标签](https://github.com/luxuriouspoll/aggregate-search-mcp/tags) · [变更记录](CHANGELOG.md)
 
@@ -88,14 +88,14 @@
 首次安装可直接使用 GitHub 上的固定版本标签。
 
 ```bash
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7'
 uv tool update-shell
 ```
 
 > **Windows / 新装 `uv` 防坑提示**：首次用 `uv tool install` 安装工具时，末尾常提示 `` `C:\Users\...\.local\bin` is not on your PATH ``，此时直接在当前窗口运行 `aggregate-search` 会报“无法将‘aggregate-search’项识别为 cmdlet…”。执行一次上面的 `uv tool update-shell`，然后**关掉并重新打开终端窗口**（已打开的旧窗口和桌面客户端不会自动刷新 `PATH`），再验证版本：
 
 ```bash
-aggregate-search --version          # 显示 aggregate-search 0.6.6
+aggregate-search --version          # 显示 aggregate-search 0.6.7
 ```
 
 如果还需要本地开发，请使用独立的项目虚拟环境，避免将全局工具链接到正在编辑的目录。按[开发与生产隔离指南](docs/development.md)初始化开发副本。
@@ -137,7 +137,7 @@ aggregate-search search "MCP 是什么" --mode free  # 真实匿名搜索
 |---|---|
 | 更新到当前目录的源码版 | `uv tool install --force --reinstall .` |
 | 保持本地可编辑安装 | `uv tool install --force --reinstall --editable .` |
-| 升级到 v0.6.6 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
+| 升级到 v0.6.7 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7'` |
 
 升级后用 `aggregate-search fetch-batch --help` 确认命令存在，再重连客户端。若已是可编辑安装且依赖没有变化，只需重连。如需额外的 token 计数依赖，参见[使用指南](docs/usage-guide.md)。
 
@@ -213,14 +213,14 @@ where.exe aggregate-search # Windows PowerShell/CMD，例如 C:\Users\你\.local
 which aggregate-search     # macOS / Linux，例如 /Users/你/.local/bin/aggregate-search
 ```
 
-### 用 uvx 临时启动 v0.6.6
+### 用 uvx 临时启动 v0.6.7
 
 ```json
 {
   "mcpServers": {
     "aggregate-search": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6", "aggregate-search"]
+      "args": ["--from", "git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7", "aggregate-search"]
     }
   }
 }
@@ -288,7 +288,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 | `escalate` | 跳过初次匿名阶段，补查尚未查询的厂商（默认 3 家），并合并同一问题的近期结果 | 可能 |
 | `all` | 查所有已启用的厂商 | 可能，通常最费额度 |
 
-**`SEARCH_MODE=free` 设置默认模式**。不传模式时只走匿名，调用方仍可用 `search_mode` 或 CLI `--mode` 显式切换。单页抓取跟随默认模式，批量抓取可额外用 `free_only=true` 收紧限制。`aggregate-search check` 在没有硬锁时仍可能调用账号。
+**`SEARCH_MODE=free` 设置默认模式**。不传模式时只走匿名，调用方仍可用 `search_mode` 或 CLI `--mode` 显式切换。批量抓取可用 `free_only=true` 限制本次请求只走匿名通道。自 0.6.7 起单页也支持该参数。`aggregate-search check` 在没有硬锁时仍可能调用账号。
 
 **要禁止服务发送账号 key**，在服务端 `.env` 设 `SEARCH_NO_ACCOUNT_KEYS=true`。硬锁开启后，搜索、抓取和 `aggregate-search check` 都只允许匿名；指定 `search_mode`、厂商或抓取后端都不能绕过。改动从下一次调用生效；要解除硬锁请明确设为 `false`，误删该行不会在运行中的服务上解锁。若客户端传入了同名非空环境变量，仍以客户端值为准。
 
@@ -380,7 +380,8 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `url` | 是 | 要抓取的 `http` / `https` 网页地址（调用前校验格式、主机名与端口合法性） |
-| `provider` | 否 | 显式指定单一抓取后端；不传按免费优先顺序尝试 |
+| `provider` | 否 | 指定单一抓取后端。未指定时按免费优先顺序尝试 |
+| `free_only` | 否 | 0.6.7 新增。传布尔值 `true` 仅使用匿名通道，默认 `false`。CLI 对应 `fetch --free-only` |
 | `start_index` | 否 | 非负字符位置，默认 `0`；用于接着上一次末尾顺序续读缓存原文 |
 | `focus` | 否 | 可选关键词或版本号/数字（如 `"配置代理"`、`"0.5.3"`、`"429"`）；按相关性提取段落并输出原文区间位置 |
 
@@ -388,7 +389,7 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 {"url": "https://example.com"}
 {"url": "https://example.com", "provider": "jina"}
 {"url": "https://example.com/long-doc", "focus": "配置代理"}
-{"url": "https://example.com/long-doc", "start_index": 20000}
+{"url": "https://example.com/long-doc", "start_index": 20000, "free_only": true}
 ```
 
 阅读与抓取策略：
@@ -420,7 +421,9 @@ Parallel、Keenable、AnySearch 不配 key 就能搜。即使配了，`auto` 的
 
 每批接受 1 至 8 个网址，按原顺序返回正文或错误。相同网址首尾去空格后只取一次。可用 `provider` 统一指定后端，`focus` 对每页生效。顺序续读时给 `web_fetch` 传同一网址、相同的 `provider` 参数和返回的 `start_index`。本次未指定后端时续读也应省略。聚焦阅读可使用想查看的区间起点。
 
-同一 MCP 进程内，单页和批次共享最新缓存。匿名请求不会读取账号抓取的原文。普通单页可以复用匿名批次刚刚获取的原文。若缓存失效或配置发生变化，单页会按当前策略重新抓取，之前的 `free_only=true` 只约束那一批。
+0.6.7 的单页调用可独立要求匿名。每次续读都要重新传 `free_only=true`，即使原批次是免费的。缓存失效时也只尝试匿名后端，禁止厂商账号和 GitHub Token。未启用本次匿名限制时仍遵循服务端策略。
+
+指定 `provider` 时，先查该后端自己的缓存，再查网址完全相同且来源后端匹配的通用匿名结果。可复用内存和符合条件的已完成共享记录，命中不发送请求、不续期。含查询参数或片段的普通网址不写入共享库，GitHub 直取有独立的文件缓存。未命中时点名已配置账号的后端仍可能消耗 Key。
 
 批量抓取按主机分配抓取名额，优先让尚未开始的网站获得机会。默认从最多 3 个并发开始，上限 5 个，同一主机最多 2 个。排队计入 `TOTAL_TIMEOUT`，按待抓取页数给下一轮和备用后端预留时间。整批默认最多预占 2 次账号调用，指定后端和换 Key 重试都占用该上限。实际扣费依厂商规则而定。只想匿名时传 `free_only=true`。服务端禁 Key 和默认 `free` 模式始终有效。
 
@@ -460,6 +463,7 @@ MONTHLY_LIMITS=volcengine:450
 
 ```bash
 aggregate-search usage 7 --github   # 查看 GitHub 直取、失败、重试、缓存及 API 额度
+aggregate-search usage 7 --fetch    # 0.6.7 抓取缓存命中层级、未命中原因、点名、强制匿名与续读次数
 aggregate-search usage 7 --clients --batches
 aggregate-search usage 7 --providers --failures
 aggregate-search usage 7 --json
@@ -489,14 +493,14 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 | `aggregate-search init --from 路径` | 从已有的 `.env` 导入 |
 | `aggregate-search path` | 显示配置目录 |
 | `aggregate-search managed --help` | 0.6.2 新增。管理独立版本，支持预检、升级、回滚与 stdio 启动。仅限本机 CLI |
-| `aggregate-search instances [--json] [--registered-only]` | 0.6.1 新增。核验当前配置目录登记的实例，并尽力识别本机未登记的旧启动器。不会重启或终止进程 |
+| `aggregate-search instances [--json] [--registered-only]` | 核验并清理失效登记。0.6.7 启动时若超过 16 条登记，也会在后台检查最多 64 条，不终止进程 |
 | `aggregate-search status` | 显示这个新进程读取的配置、Key、用量和抓取顺序；确认常驻服务当前限额请用 `web_status` |
 | `aggregate-search reset-cooldown <厂商> [--apply]` | 默认只预览；加 `--apply` 才清除该厂商有效的账号 Key 冷却，包括已移出配置的旧指纹。不会清除日/月用量或匿名限流 |
 | `aggregate-search search 关键词` | 支持 `--mode`、`--region`、`--providers`、`--max`、`--total`、`--time-range`、`--domains`、`--exclude-domains`、`--exa-search-type lite` 或 `--exa-search-type auto` |
-| `aggregate-search fetch URL [后端] [--start-index N] [--focus 关键词]` | 抓网页正文，支持按字符位置续读与关键词聚焦（`--start-index` 为负数时退出码为 `2`） |
+| `aggregate-search fetch URL [后端] [--start-index N] [--focus 关键词] [--free-only]` | 抓网页正文，支持按字符位置续读与关键词聚焦（`--start-index` 为负数时退出码为 `2`） |
 | `aggregate-search fetch-batch URL1 URL2 [--provider 后端] [--focus 关键词] [--free-only]` | 并行读多页，逐项返回结果 |
 | `aggregate-search check [关键词]` | 发送真实请求逐家诊断；带 key 的请求会计入用量，开启 `SEARCH_NO_ACCOUNT_KEYS=true` 后只测匿名通道 |
-| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天。支持 `--clients`、`--providers`、`--batches`、`--failures`、`--github` 和 `--json` |
+| `aggregate-search usage [天数]` | 使用记录汇总，默认 7 天。支持 `--clients`、`--providers`、`--batches`、`--fetch`、`--failures`、`--github` 和 `--json` |
 | `aggregate-search selftest` | 离线自测，不联网，不读也不改你的配置 |
 
 例如，搜索最近 30 天的指定站点（`--domains` 用逗号隔开），或聚焦抓取某个仓库：
@@ -504,6 +508,7 @@ aggregate-search usage 7     # 近 7 天：各家调用次数、成功率、平�
 ```bash
 aggregate-search search "Python 版本更新" --mode free --time-range month --domains docs.python.org,python.org
 aggregate-search search "Python TaskGroup" --mode free --providers tavily --exclude-domains reddit.com
+aggregate-search fetch https://docs.python.org/3/library/asyncio-task.html --start-index 20000 --free-only  # 0.6.7
 aggregate-search fetch-batch https://docs.python.org/3/library/asyncio.html https://docs.python.org/3/library/asyncio-task.html --free-only --focus TaskGroup
 aggregate-search search "Python TaskGroup" --providers exa --exa-search-type lite  # 使用账号额度
 aggregate-search fetch "https://github.com/modelcontextprotocol/modelcontextprotocol" --focus "stdio"
@@ -605,12 +610,12 @@ Perplexity 默认**不参与自动补搜**（它每次搜索是一次大模型�
 | `FETCH_HOST_LIMIT` | `2` | 同批同一主机并发上限 |
 | `FETCH_ATTEMPT_TIMEOUT` | `10` | 单次抓取后端时限，单位秒 |
 | `EARLY_RETURN_MS` | `650` | 简单查询至少两家给出充分证据后再等待的毫秒数。0 禁用 |
-| `SHARED_CACHE` | `false` | 启用本地 SQLite 匿名缓存。0.6.6 允许 `free` 和 `auto` 复用达标的匿名首轮搜索和匿名网页正文，保留版本、配置目录、硬锁和网络隔离。详见[使用指南](docs/usage-guide.md) |
+| `SHARED_CACHE` | `false` | 启用本地 SQLite 匿名缓存。0.6.7 会统一 `NO_PROXY` 规则的空白、顺序和重复项。0.6.6 允许 `free` 和 `auto` 复用达标的匿名首轮搜索和匿名网页正文，保留版本、配置目录、硬锁和网络隔离。详见[使用指南](docs/usage-guide.md) |
 | `SEARCH_CACHE_TTL` | `60` | 匿名共享搜索缓存秒数，0 禁用 |
 | `USAGE_LOG_DETAILS` | `false` | 显式开启才记录脱敏后的查询、网址路径和错误详情 |
 | `FETCH_BATCH_KEYED_LIMIT` | `2` | 整批最多预占的账号次数，设为 0 则只走匿名 |
 | `FETCH_CACHE_TTL` | `300` | 普通网页、Issue、Release 缓存秒数，0 关闭全部网页缓存 |
-| `GITHUB_TOKEN` | 空 | 0.6.6 可选。仅用于 GitHub REST，Raw 永远匿名。服务端硬锁、免费模式、仅免费批次及开发隔离时禁用 |
+| `GITHUB_TOKEN` | 空 | 0.6.6 可选。仅用于 GitHub REST，Raw 永远匿名。服务端硬锁、免费模式、强制匿名请求及开发隔离时禁用 |
 | `GITHUB_API_HOURLY_LIMIT` | `40` | 同一配置目录最近 3600 秒的匿名 REST 预占上限。0 关闭匿名 REST，保留 Raw |
 | `GITHUB_API_RESERVE` | `10` | 估计剩余次数达到或低于此数时停止 REST 预占 |
 | `GITHUB_BATCH_RESCUES` | `3` | 每批 Contents / README 补救次数上限，范围 0 到 8 |
@@ -625,7 +630,9 @@ Perplexity 默认**不参与自动补搜**（它每次搜索是一次大模型�
 
 完整文本预算涵盖标题、链接、来源、成本和外部内容标签，不含 MCP 协议封装和客户端额外提示。搜索优先压缩摘录，再精简条目。单页和批量抓取会重新计算展示区间，请用返回的实际位置续读。状态过长时可用 CLI 的 `aggregate-search status` 查看完整记录。
 
-要按 [tiktoken](https://github.com/openai/tiktoken) 的 `o200k_base` 计数，在安装项目的 Python 环境执行 `python -m pip install ".[tokens]"`，再运行一次 `python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"` 缓存官方词表。首次缓存需要联网。给服务配置 `SEARCH_RESPONSE_MAX_TOKENS=8192` 并重新连接。缺少依赖或本地词表校验失败时，按每个 UTF-8 字节最多一个 token 保守限制。其他分词器的实际计数可能不同。
+要按 [tiktoken](https://github.com/openai/tiktoken) 的 `o200k_base` 计数，在安装项目的 Python 环境执行 `python -m pip install ".[tokens]"`，再运行一次 `python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"` 缓存官方词表。首次缓存需要联网。建议先给预热命令和 MCP 进程设置相同的持久化 `TIKTOKEN_CACHE_DIR`，避免系统清理临时词表。仅写入服务的 `.env` 不生效。更换进程环境变量后需重连。
+
+设置 `SEARCH_RESPONSE_MAX_TOKENS=8192` 后，0.6.7 的 `web_status` 和 `aggregate-search status` 会显示分词器版本和精确计数状态，或明确提示降级及实际字节上限。若本地词表缺失或校验失败，在原目录补回有效词表后，再次查看状态或处理需要精确计数的长响应即可恢复，无需重连。上限为 0 时只限制字节，不检查分词器。详见[使用指南](docs/usage-guide.md)。
 
 ### 网络
 
@@ -875,7 +882,7 @@ python scripts/eval_ranking.py --check
 
 ## 变更记录
 
-查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.6 的变化、升级说明及历史版本。
+查看 [CHANGELOG.md](CHANGELOG.md) 了解 0.6.7 的变化、升级说明及历史版本。
 
 ## 许可
 

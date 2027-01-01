@@ -327,3 +327,38 @@ class GitHubTokenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(self.requests[0].url), raw)
         self.assertEqual(result.auth, "anon")
         self.assertNotIn("authorization", self.requests[0].headers)
+
+    async def test_single_free_only_is_anonymous_for_pr_and_contents_rescue(self):
+        self.responses = [self.meta("public PR"), httpx.Response(503, text="Backend.max_conn reached"),
+                          httpx.Response(200, text="public contents")]
+        self.assertIn("public PR", await server.web_fetch(self.pull, free_only=True))
+        self.assertIn("public contents", await server.web_fetch(self.blob + "file.py", free_only=True))
+        self.assertEqual([req.url.host for req in self.requests],
+                         ["api.github.com", "raw.githubusercontent.com", "api.github.com"])
+        self.assertTrue(all("Authorization" not in req.headers for req in self.requests))
+        self.assertEqual(budget.snapshot()["used_hour"], 2)
+        self.assertEqual(usage.report(1)["totals"].get("keys", 0), 0)
+        self.fallback.assert_not_awaited()
+
+    async def test_concurrent_free_only_single_cannot_join_authenticated_github(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def overlap(request):
+            if "authorization" in request.headers:
+                started.set()
+                await release.wait()
+                return self.meta("restricted PR")
+            return self.meta("public PR")
+
+        with patch.object(self, "reply", overlap):
+            task = asyncio.create_task(server.web_fetch(self.pull))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                anonymous = await asyncio.wait_for(server.web_fetch(self.pull, free_only=True), 2)
+            finally:
+                release.set()
+                account = await task
+            self.assertIn("restricted PR", account)
+            self.assertIn("public PR", anonymous)
+            self.assertNotIn("restricted", anonymous)
+        self.assertNotIn(b"restricted", (self.root / "shared-cache.sqlite3").read_bytes())

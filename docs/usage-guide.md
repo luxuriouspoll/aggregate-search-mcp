@@ -1,10 +1,47 @@
 # aggregate-search 使用指南
 
-> 安装示例使用已发布的 [v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6)。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
+> 安装示例使用已发布的 [v0.6.7](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.7)。0.6.2 提供[可选升级预检和回滚](upgrade.md)，并包含 0.6.1 的[开发隔离、实例检查及代码变更提醒](development.md)。
 
 第一次使用可从下方安装开始。已用旧版的用户可以保留 MCP 注册项、配置和本地用量记录，直接更新程序。完整参数见 [项目介绍](../README.md)。
 
-本指南涵盖 **v0.6.6**，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+本指南适用于 **v0.6.7**，支持 21 家厂商和四个工具。升级后可以使用 TinyFish、Linkup、Exa Lite、Tavily 匿名访问、站点排除、批量抓取、故障暂停和完整响应预算。
+
+## 0.6.7
+
+升级后请重连 stdio 客户端，以便刷新 `web_fetch` 的 `free_only` 参数。
+
+### 免费批次后如何续读
+
+假设上次未指定后端，结果给出的下一位置是 2500。下一次用同一网址，省略 `provider`，向 `web_fetch` 传入以下参数。
+
+```json
+{"url":"https://docs.python.org/3/library/asyncio-task.html","start_index":2500,"free_only":true}
+```
+
+```sh
+aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --start-index 2500 --free-only
+aggregate-search usage 7 --fetch
+aggregate-search usage 7 --fetch --json
+```
+
+- `free_only` 是布尔值，默认 `false`。单页和批量都可要求本次强制匿名。可同时使用 `focus`，按原文顺序翻页时请省略它。不得通过 `false` 覆盖硬锁、服务端免费模式或开发隔离。
+- 点名后端时优先检查专属缓存，未命中才检查完全相同网址和实际后端的通用匿名记录。通常先查内存，开启共享后还可只读查找已完成的共享记录。命中不延长有效期。不匹配时保留原记录，点名请求按原有策略执行，可能动用账号。
+- 带查询串、普通片段和 GitHub 专用链接不会进入普通网页共享缓存。另一个进程读取带参数的网址可能需要重新请求。若要避免使用账号，仍需显式传 `free_only=true`。
+
+### 如何读抓取诊断
+
+`usage --fetch` 将独立单页和每个批次去重后的页面各计一次，批次汇总不再计页。JSON 结果在 `fetch` 下提供以下汇总。
+
+| 字段 | 含义 |
+|---|---|
+| `pages` | 统计到的抓取页数 |
+| `explicit`、`free_only`、`continued` | 点名后端、执行时强制匿名、正数 `start_index` 的次数。这三项可以重叠。默认策略下恰好走匿名不等于强制匿名 |
+| `cache_levels` | `memory` 进程内、`shared` 共享磁盘、`merged` 等待同一次在途结果 |
+| `miss_reasons` | `not_cached` 没有可用记录、`expired` 本地原文过期、`disabled` 关闭网页缓存、`shared_off` 未开启共享、`query` 或 `fragment` 不共享、`provider_mismatch` 后端不匹配、`incompatible` 身份或配置不兼容、`github_direct` 不走普通共享路径，以及 `rejected`、`deadline`、`internal` 等未完成原因 |
+
+单页日志新增 `cache_level`、`cache_miss_reason` 和上述三个布尔值。未命中时层级为 `none`。旧记录无法判断的层级或原因显示为 `unknown`，没有标记的旧记录不计入三项布尔计数。分类只记录可观察到的原因。例如不同进程的配置或网络标识不同，仅凭本机的一次未命中无法推断具体差异。新增诊断不记录网址、查询词、Key、代理、网址指纹或原始客户端名称。
+
+启动登记后，若同一配置目录的 JSON 文件超过 16 条，后台最多检查 64 条。仅在核对 PID 和创建时间后清理确认失效的登记。权限不足、文件身份异常、格式无效或无法确认的记录保留。此操作不会结束进程。需要完整检查时仍可用 `aggregate-search instances`。
 
 ## 0.6.6
 
@@ -15,7 +52,7 @@
 - `web_status` 和 `aggregate-search usage 7 --github` 显示令牌策略。JSON 报告中的 `token_configured` 表示已配置，`token_enabled` 表示当前策略允许使用，均不代表上游授权有效。匿名预算仍可通过 `remaining` 和 `used_hour` 查看。
 - 可直接抓取 `https://github.com/<owner>/<repo>/pull/<编号>` 的标题与正文。该链接不能带查询串或片段。文件路径支持 `@types/node`、`%20` 和 UTF-8 编码的中文文件名。空段、路径穿越、编码的分隔符或控制字符会被拒绝。
 
-**共享缓存与统计**。开启 `SHARED_CACHE=true` 后，在版本、配置目录、匿名硬锁、代理及内容相关设置一致时，`free` 和 `auto` 可以双向复用通过质量检查的匿名首轮搜索结果。匿名抓取到的普通网页也可在这两种模式下复用，包括批量与单页之间的续读。首次任务仍在进行时，另一模式只会等待已验证的匿名磁盘结果，不会接收账号响应。点名后端、含查询串的网址和关闭缓存的请求不共享这份网页磁盘缓存。
+**共享缓存与统计**。开启 `SHARED_CACHE=true` 后，在版本、配置目录、匿名硬锁、代理及内容相关设置一致时，`free` 和 `auto` 可以双向复用通过质量检查的匿名首轮搜索结果。匿名抓取到的普通网页也可在这两种模式下复用，包括批量与单页之间的续读。首次任务仍在进行时，另一模式只会等待已验证的匿名磁盘结果，不会接收账号响应。从 0.6.7 开始，点名后端时还可以只读复用同一网址、同一后端的通用匿名缓存。带查询串的网址或关闭缓存的请求不使用这份网页磁盘缓存。
 
 不同的热加载序号、日志选项和展示预算不会隔离磁盘结果。更改搜索或网页缓存有效期只影响对应类别。进程内合并仍按配置快照隔离。公开文档正文含 `?token=demo` 等示例可缓存，签名 URL、明确的云签名和本机已配置凭据仍会拦截。正文缓存保存在本机，敏感内容不应提交给搜索或抓取服务。客户端优先按握手名分类，无法识别时回退到进程启动时识别的白名单宿主，其余记为 `other`。
 
@@ -51,7 +88,7 @@ aggregate-search usage 7 --github --json
 
 **GitHub**。不点名后端即可匿名尝试 README、公开 Raw 文件和标准 Blob 文件。例子是 `https://github.com/luxuriouspoll/aggregate-search-mcp/blob/v0.6.2/aggregate_search/__init__.py#L1-L8`。支持 UTF-8 文本，保留缩进。行号直取失败时，普通后端可能返回整页。此时响应会提示范围未核实，结果不会写入行号缓存。公开 Issue、最新 Release 和指定标签的 Release 默认通过 GitHub 匿名 API 读取标题和正文。直取使用固定 HTTPS 主机，不跟随跳转。带查询参数、复杂路径或接口受限时，仍按普通抓取策略处理。只提交适合发给外部服务的公开链接。
 
-**用量与隐私**。在开发虚拟环境中执行以下命令。每次批量请求会记录各个去重后的页面和一个批次汇总，二者通过随机批次号关联。历史记录没有客户端标签时显示 `unknown`。客户端按 MCP 握手中声明的名称分类，只供统计使用，未识别名称归为 `other`。
+**用量与隐私**。在项目的虚拟环境中执行以下命令。每次批量请求会记录各个去重后的页面和一个批次汇总，二者通过随机批次号关联。历史记录没有客户端标签时显示 `unknown`。客户端按 MCP 握手中声明的名称分类，只供统计使用，未识别名称归为 `other`。
 
 ```sh
 aggregate-search usage 7 --clients --providers
@@ -61,7 +98,7 @@ aggregate-search usage 7 --json
 
 `keys` 表示带账号的请求尝试数，历史抓取没有换 Key 明细时按一次计。预占不一定产生费用。失败分类包含已成功回退的尝试和未发出的跳过项，不能等同于最终失败页数。`queue_ms` 是各页排队时间之和，`elapsed_ms` 是各批耗时之和。默认不记录原始查询、网址或后端报错。显式设 `USAGE_LOG_DETAILS=true` 才保留脱敏后的详情，开启后本机记录仍可能含敏感信息。切换设置不会清理旧日志。
 
-**跨进程共享**。默认只在当前进程合并相同的并发普通搜索及未指定后端的抓取。保持相同配置和版本时，可在各实例共用的配置目录中设置 `SHARED_CACHE=true`。SQLite 文件 `shared-cache.sqlite3` 仅复用符合条件的匿名结果。简单查询的首轮结果需满足覆盖要求，默认有效 60 秒（`SEARCH_CACHE_TTL`）。网页沿用 `FETCH_CACHE_TTL`，默认 300 秒。两者设 0 可分别关闭。账号结果、带查询参数的网页、含常见签名参数的结果以及带普通 URL 片段的网页不进入共享库。GitHub 的 `#L2-L8` 等行号片段可以缓存。跟随系统代理时，不同代理环境变量的进程使用不同缓存标识。点名厂商、复杂搜索、筛选条件和手动补搜保留独立请求。数据库不可写时降级为普通调用。
+**跨进程共享**。默认只在当前进程合并相同的并发普通搜索及未指定后端的抓取。保持相同配置和版本时，可在各实例共用的配置目录中设置 `SHARED_CACHE=true`。SQLite 文件 `shared-cache.sqlite3` 仅复用符合条件的匿名结果。简单查询的首轮结果需满足覆盖要求，默认有效 60 秒（`SEARCH_CACHE_TTL`）。网页沿用 `FETCH_CACHE_TTL`，默认 300 秒。两者设 0 可分别关闭。账号结果、带查询参数的网页、含常见签名参数的结果以及带普通 URL 片段的网页不进入共享库。GitHub 的 `#L2-L8` 等行号片段可以缓存。跟随系统代理时，0.6.7 统一环境变量名的大小写，按有效的代理取值区分缓存。仅对 `NO_PROXY` 的逗号分隔项去除首尾空白、删除空项和重复项并排序。域名规则、端口、代理地址和凭据不同仍隔离。未规范化代理请求本身。搜索时点名厂商、复杂查询、筛选条件和手动补搜保留独立请求。数据库不可写时降级为普通调用。
 
 共享库的索引使用摘要，但正文和搜索结果以明文保存在本机，可能含网址和用户查询内容。最多保存 64 条，每条至多 512000 字节。过期记录在下次访问时清理。关闭日志不会关闭缓存。若要求不留本地内容，请保持共享关闭，并关闭使用日志。
 
@@ -77,12 +114,12 @@ aggregate-search usage 7 --json
 |---|---|
 | 首次安装本地源码 | `uv tool install .` |
 | 用本地源码更新已有 uv 工具 | `uv tool install --force --reinstall .` |
-| 首次安装 v0.6.6 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
-| 将已有 uv 工具更新到 v0.6.6 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'` |
+| 首次安装 v0.6.7 | `uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7'` |
+| 将已有 uv 工具更新到 v0.6.7 | `uv tool install --force --reinstall 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7'` |
 
 首次使用 `uv tool` 时，运行 `uv tool update-shell`，然后**新开终端**，让 `PATH` 生效。若原来用 pipx 或独立虚拟环境管理程序，建议继续用原工具更新，避免多个入口指向不同版本。
 
-在新终端中完成本地检查。标签安装应显示 `0.6.6`，源码安装应与所选提交的版本一致。
+在新终端中完成本地检查。标签安装应显示 `0.6.7`，源码安装应与所选提交的版本一致。
 
 ```powershell
 aggregate-search --version
@@ -143,13 +180,13 @@ aggregate-search fetch 'https://docs.python.org/3/library/asyncio-task.html' --f
 
 用 `web_fetch_batch` 的 `urls` 参数传入 1 至 8 个网址。重复网址只抓一次，按输入顺序返回每项结果。`provider`、`focus` 对整批生效。用 `free_only=true` 强制整批匿名，需要续读某一页时改用 `web_fetch`。批量命令用 `--provider` 指定后端，单页命令则把后端名写在网址之后。
 
-续读时沿用原网址、相同的后端参数和服务返回的字符位置。单页和批量共享最新的缓存原文，匿名请求不会读取账号缓存。若缓存已经过期，普通单页可能使用账号重新抓取。只允许匿名时，请设置下节的服务端硬锁。
+续读时沿用原网址、相同的后端参数和服务返回的字符位置。单页和批量共享最新的缓存原文，匿名请求不会读取账号缓存。若缓存已经过期，普通单页可能使用账号重新抓取。匿名续读请在单页操作中再次传 `free_only=true`，CLI 用 `fetch --free-only`。若原批次未点名后端，续读时也应省略 `provider`。需要对所有请求禁止账号调用时，请设置服务端硬锁。
 
 ## 4. 选择账号策略与补搜方式
 
 | 想达到的效果 | 如何设置 | 适用范围 |
 |---|---|---|
-| 本次只匿名 | 搜索传 `search_mode="free"`，批量抓取传 `free_only=true` | 每次调用单独指定 |
+| 本次只匿名 | 搜索传 `search_mode="free"`，单页和批量抓取传 `free_only=true` | 每次调用单独指定 |
 | 默认只匿名 | `SEARCH_MODE=free` | 搜索仍可显式切换模式。单页和批量抓取都会遵守该默认值。`check` 独立于它 |
 | 禁止发送厂商账号 Key | `SEARCH_NO_ACCOUNT_KEYS=true` | 搜索、单页和批量抓取、`check` 都受此限制，工具参数无法解除 |
 | 匿名不足时自动补搜 | 默认 `SEARCH_MODE=auto` | 0.6.4 的普通搜索先检查匿名结果的覆盖度，再决定是否需要账号通道。点名厂商时按该厂商的配置调用 |
@@ -239,16 +276,28 @@ uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktok
 
 如果用独立虚拟环境，在服务所在环境执行 `python -m pip install '.[tokens]'`，再执行 `python -c "import tiktoken; tiktoken.get_encoding('o200k_base')"`。
 
-预缓存和 MCP 服务需能访问同一目录。可给两者的**进程环境**指定相同的 `TIKTOKEN_CACHE_DIR`，其次查找 `DATA_GYM_CACHE_DIR`，都未设置时用系统临时目录下的 `data-gym-cache`。只把缓存路径写进应用 `.env` 不会生效。
+预缓存和 MCP 服务需能访问同一目录。可给两者的**进程环境**指定同一个持久化目录 `TIKTOKEN_CACHE_DIR`，其次查找 `DATA_GYM_CACHE_DIR`，都未设置时用系统临时目录下的 `data-gym-cache`。只把缓存路径写进应用 `.env` 不会生效。
 
-可在应用 `.env` 中设 `SEARCH_RESPONSE_MAX_TOKENS=8192`，安装或预热后重启服务。正数最小值为 512，字节上限仍同时生效。服务不会自动下载词表。缺少分词组件、词表未缓存或校验失败时，按每个 UTF-8 字节最多一个 token 保守限制，输出可能明显变短。模型采用其它词表时，实际计数可能不同。
+建议使用仓库外、仅当前用户可访问的非临时目录。例如在 PowerShell 中为当前终端设置以下变量后再执行上面的词表预热命令。
+
+```powershell
+$env:TIKTOKEN_CACHE_DIR = Join-Path $HOME '.aggregate-search/tiktoken-cache'
+```
+
+另在启动 MCP 的客户端环境里设置相同的绝对路径。改变进程环境后重连，单独在另一个终端设置变量不会改变已运行的服务。保留源码可编辑安装时，更新 uv 工具也应保留原来的 `--editable` 和 `--with 'tiktoken>=0.9,<1'`。
+
+服务配置的示例值为 `SEARCH_RESPONSE_MAX_TOKENS=8192`，正数最小值 512。0.6.7 的 `web_status` 与 CLI `status` 都会报告实际计数状态。
+
+- 值为 0 时只限制字节，不检查词表。启用且就绪时显示 tiktoken 版本及 `o200k_base` 精确计数，完整响应须同时满足字节和 Token 两项上限。其他模型使用的词表可能不同。
+- 依赖不可用、词表缺失或校验失败时，状态中会明确提示降级。此时按 UTF-8 字节保守限制，实际上限取两项设置中的较小值。例如 32768 字节和 8192 tokens 会降为 8192 字节。
+- 服务不自动下载词表。在原目录补回有效词表后，再次查看状态或处理需要分词的长响应即可自动恢复。进程已经加载成功的分词器仍可使用内存副本。
 
 ## 6. 常见卡点
 
 | 现象 | 建议操作 |
 |---|---|
 | 终端或客户端找不到命令 | 运行 `uv tool update-shell`，重新打开终端和客户端。仍有问题时用 `where.exe aggregate-search` 或 `command -v aggregate-search` 查看实际入口 |
-| 升级后仍显示 0.5.4 | 确认已安装 v0.6.6，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
+| 升级后仍显示 0.5.4 | 确认已安装 v0.6.7，核对终端和客户端使用的程序路径及 uvx 版本标签，再重连 |
 | Windows 报拒绝访问（os error 5） | 先停掉仍占用可执行文件的 MCP 进程，再重跑所选安装命令 |
 | 超时、限流或无结果 | 先查看 `web_status` 中的代理、网络暂停、匿名冷却和本地限额，再用 `--mode free` 单独试查。**`check` 会发出真实请求**，未开硬锁时可能消耗多个账号的额度 |
 | GitHub README 直取超时 | 如已设置 `SEARCH_PROXY`，可在 `PROXY_PROVIDERS` 原有名单中追加 `github`。其他通道默认跟随系统代理 |

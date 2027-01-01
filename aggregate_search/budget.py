@@ -1,10 +1,11 @@
 """Whole response limits are applied to the model-facing text, including markup."""
 from dataclasses import dataclass
-from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
+from threading import Lock
 
 
 # Match tiktoken_ext.openai_public.o200k_base and tiktoken.load.read_file_cached.
@@ -20,20 +21,64 @@ def _cache_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "data-gym-cache")
 
 
-@lru_cache(maxsize=1)
-def _cached_encoder(directory: str):
+_VOCAB_FILE = hashlib.sha1(_O200K_URL, usedforsecurity=False).hexdigest()
+_ENCODER_LOCK = Lock()
+# A loaded encoder remains usable after the temporary vocabulary file disappears.
+# Store only successes. A miss must not outlive a subsequent prewarm or installation.
+_ready = None
+
+
+def _encoder_state(directory: str):
+    """Return the encoder and its version, or a safe, path-free failure reason."""
+    global _ready
     if not directory:
-        return None
-    try:
-        path = Path(directory) / hashlib.sha1(_O200K_URL, usedforsecurity=False).hexdigest()
-        if not path.is_file() or path.stat().st_size != 3_613_922:
-            return None
-        if hashlib.sha256(path.read_bytes()).hexdigest() != _O200K_HASH:
-            return None
-        import tiktoken
-        return tiktoken.get_encoding("o200k_base")
-    except (ImportError, OSError, ValueError, RuntimeError):
-        return None
+        return None, "词表缓存目录已禁用"
+    with _ENCODER_LOCK:
+        if _ready is not None and _ready[0] == directory:
+            return _ready[1]
+        path = Path(directory) / _VOCAB_FILE
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != 3_613_922:
+                return None, "词表校验失败"
+            import tiktoken
+            if hashlib.sha256(path.read_bytes()).hexdigest() != _O200K_HASH:
+                return None, "词表校验失败"
+            # Check the loader's actual cache location again before handing off.
+            if directory != _cache_dir() or not path.is_file():
+                return None, "词表目录或文件已变化"
+            encoder = tiktoken.get_encoding("o200k_base")
+            if encoder is None:
+                return None, "分词器不可用"
+            version = getattr(tiktoken, "__version__", None)
+            if not version:
+                from importlib import metadata
+                version = metadata.version("tiktoken")
+        except FileNotFoundError:
+            return None, "本地词表缺失"
+        except ImportError:
+            return None, "tiktoken 未安装或不可用"
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return None, "分词器或词表加载失败"
+        _ready = (directory, (encoder, version))
+        return _ready[1]
+
+
+def _cached_encoder(directory: str):
+    return _encoder_state(directory)[0]
+
+
+def tokenizer_status(max_bytes: int, max_tokens: int) -> str:
+    """Describe the active limits without importing the optional library if disabled."""
+    limits = f"完整返回上限 {max_bytes} 字节"
+    if not max_tokens:
+        return limits + "，Token 限制未开启。"
+    limits += f" / {max_tokens} tokens"
+    encoder, detail = _encoder_state(_cache_dir())
+    if encoder is not None:
+        return f"{limits}。tiktoken {detail}，o200k_base 已就绪，精确 Token 计数。"
+    return (f"{limits}。⚠ o200k_base 未就绪（{detail}），已降级为 UTF-8 字节保守计数，"
+            f"实际上限 {min(max_bytes, max_tokens)} 字节。")
 
 
 @dataclass(frozen=True)

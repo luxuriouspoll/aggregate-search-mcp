@@ -9,10 +9,12 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from threading import Lock
 import time
 import uuid
 from urllib.parse import unquote
+from urllib.request import getproxies_environment
 
 from . import config, __version__
 
@@ -69,14 +71,26 @@ def _safe(payload):
         return False
 
 
+def _proxy_scope():
+    # Match HTTPX's environment precedence, including a lowercase override on POSIX.
+    # Proxy addresses and bypass rule contents must otherwise remain byte-for-byte distinct.
+    env = getproxies_environment()
+    scope = [(name, env[name]) for name in ("http", "https", "all") if name in env]
+    rules = {rule.strip() for rule in env.get("no", "").split(",") if rule.strip()}
+    if rules:
+        scope.append(("no", tuple(sorted(rules))))
+    elif not scope and env and sys.platform in ("win32", "darwin"):
+        # Even a nonempty string of separators can suppress OS proxy fallback
+        # when no proxy address was supplied. Keep that case distinct.
+        scope.append(("env_only", True))
+    return tuple(scope)
+
+
 def _identity(kind, args, names):
     s = config.get_settings()
     values = [(name, sorted(v) if isinstance(v, frozenset) else v)
               for name in names for v in (getattr(s, name),)]
-    proxies = ()
-    if s.USE_SYSTEM_PROXY:
-        proxies = sorted((k, v) for k, v in os.environ.items()
-                         if k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+    proxies = _proxy_scope() if s.USE_SYSTEM_PROXY else ()
     raw = repr((__version__, kind, config.CONFIG_DIR, config.force_anonymous(), proxies, values, args))
     return sha256(raw.encode("utf8", "surrogatepass")).hexdigest()
 
@@ -184,6 +198,31 @@ async def _claim(key, owner, lease, invalid):
         except (OSError, sqlite3.Error, RuntimeError):
             pass
         raise
+
+
+def _published(key):
+    """A backend-specific read must never evict, claim or refresh a generic entry."""
+    path = config.checked_database("shared-cache.sqlite3")
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db.execute("SELECT payload, expires FROM entries WHERE id=? AND owner IS NULL "
+                          "AND expires>? AND payload IS NOT NULL", (key, time.time())).fetchone()
+
+
+async def lookup(key, decode):
+    """Read an already published anonymous result without acquiring a lease."""
+    if not _allowed():
+        return None
+    try:
+        row = await asyncio.to_thread(_published, key)
+        if row and row[1] > time.time() and _allowed() and _safe(row[0]):
+            return decode(json.loads(row[0]))
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError,
+            RuntimeError, OverflowError, RecursionError):
+        pass
+    return None
 
 
 async def cached(key, work, deadline, ttl, encode, decode):

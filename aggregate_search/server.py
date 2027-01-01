@@ -21,7 +21,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from html import escape
 from ipaddress import ip_address
@@ -29,9 +29,10 @@ from urllib.parse import quote, urlsplit
 
 from anyio import fail_after
 from mcp.server.fastmcp import FastMCP
+from pydantic import StrictBool
 
 from . import __version__, batching, config, github_budget, github_fetch, health, runtime_info, shared, usage
-from .budget import ResponseBudget
+from .budget import ResponseBudget, tokenizer_status
 from .config import (
     CONFIG_DIR,
     ENV_FILE,
@@ -127,17 +128,25 @@ _FETCH_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
 _FETCH_CACHE_MAX = 64
 
 
-def _fetch_cache_get(key, ttl=None):
+def _fetch_cache_get(key, ttl=None, *, trace=None):
     """取缓存（TTL 内有效）。返回 None 表示没有可用的缓存。"""
     settings = config.get_settings()
     if settings.FETCH_CACHE_TTL <= 0:
         return None
     entry = _FETCH_CACHE.get(key)
     if not entry:
+        # At most 64 slots. A different revision can explain a local miss, but
+        # never infer another client's configuration from a missing disk key.
+        if trace is not None and trace.miss == "not_cached" and any(
+            isinstance(slot, tuple) and slot[1:] == key[1:] for slot in _FETCH_CACHE
+        ):
+            trace.miss = "incompatible"
         return None
     result, at = entry
     if time.monotonic() - at > (settings.FETCH_CACHE_TTL if ttl is None else ttl):
         _FETCH_CACHE.pop(key, None)
+        if trace is not None:
+            trace.miss = "expired"
         return None
     _FETCH_CACHE.move_to_end(key)
     return result
@@ -1239,7 +1248,8 @@ Args:
     url: 要抓取的网页地址（http / https）
     start_index: 非负字符位置，默认 0；顺序续读缓存原文，缓存失效会重新抓取。
     focus: 可选关键词，按相关性返回段落与原文位置；省略时顺序阅读。
-    provider: 可选，只用指定后端；可选 {', '.join(FETCH_PROVIDERS)}
+    free_only: 设为 true 只走匿名，禁止发送账号凭据和访问令牌。续读免费批次时也请设为 true。
+    provider: 可选。续读未点名的批次时省略 provider 可复用缓存。点名只用该后端，未命中时可能使用账号。可选 {', '.join(FETCH_PROVIDERS)}
 """
 
 
@@ -1265,13 +1275,22 @@ class _FetchedPage:
 
 @mcp.tool(description=_fetch_description())
 @config.with_runtime_settings
-async def web_fetch(url: str, provider: str | None = None, start_index: int = 0, focus: str = "") -> str:
+async def web_fetch(
+    url: str, provider: str | None = None, start_index: int = 0, focus: str = "", free_only: StrictBool = False,
+) -> str:
     """抓取网页正文。给模型看的说明见 _fetch_description()。"""
     if type(start_index) is not int or start_index < 0:
         return "start_index 必须是非负整数。"
     if not isinstance(focus, str):
         return "focus 必须是文本。"
-    page = await _fetch_page(url, provider, time.monotonic() + config.get_settings().TOTAL_TIMEOUT)
+    if type(free_only) is not bool:
+        return "free_only 必须是布尔值。"
+    deadline = time.monotonic() + config.get_settings().TOTAL_TIMEOUT
+    if free_only:
+        with config.use_settings(SEARCH_MODE="free"), github_budget.batch(), batch_quota(0, deadline):
+            page = await _fetch_page(url, provider, deadline, continued=start_index > 0)
+    else:
+        page = await _fetch_page(url, provider, deadline, continued=start_index > 0)
     settings = config.get_settings()
     budget = ResponseBudget(settings.SEARCH_RESPONSE_MAX_BYTES, settings.SEARCH_RESPONSE_MAX_TOKENS)
     if isinstance(page, str):
@@ -1291,7 +1310,9 @@ async def web_fetch(url: str, provider: str | None = None, start_index: int = 0,
     return page.prefix.splitlines()[0] + "\n引用超出响应预算，未展示正文。"
 
 
-async def _fetch_page(url: str, provider: str | None, deadline: float) -> _FetchedPage | str:
+async def _fetch_page(
+    url: str, provider: str | None, deadline: float, *, continued: bool = False,
+) -> _FetchedPage | str:
     """单页和批量复用同一条缓存、后端回退和日志路径，展示在抓取后单独处理。"""
     settings = config.get_settings()
     started = time.monotonic()
@@ -1327,65 +1348,139 @@ async def _fetch_page(url: str, provider: str | None, deadline: float) -> _Fetch
             f"当前配置只做匿名调用，而 {explicit} 必须带 key 才能抓取。"
             f"可匿名使用的后端: {', '.join(anonymous_backends)}"
         )
-    chain = [(explicit, free_only)] if explicit else fetch_chain()
+    trace = _FetchTrace(free_only)
+    page = await _resolve_page(url, explicit, deadline, target, trace)
+    result = page.result if isinstance(page, _FetchedPage) else None
+    hit = result is not None and trace.level != "none"
+    event = {
+        "tool": "web_fetch", "backend": result.provider if result else "",
+        "auth": result.auth if result else "", "chars": len(result.content) if result else 0,
+        "cache_hit": hit, "cache_level": trace.level if hit else "none", "merged": trace.level == "merged",
+        "explicit": bool(explicit), "free_only": free_only, "continued": continued,
+        "attempts": trace.attempts, "elapsed_ms": int((time.monotonic() - started) * 1000),
+    }
+    if not hit:
+        event["cache_miss_reason"] = trace.miss
+    if settings.USAGE_LOG_DETAILS:
+        event["url"] = _loggable_url(url)
+    usage.log_event(event)
+    return page
+
+
+@dataclass
+class _FetchTrace:
+    """One record per caller, including coalesced readers. Never share this with a waiter."""
+    free_only: bool
+    attempts: list[dict] = field(default_factory=list)
+    level: str = "none"
+    miss: str = "not_cached"
+
+
+async def _resolve_page(url, explicit, deadline, target, trace):
+    settings = config.get_settings()
     cache_key = (settings.revision, explicit, url)
-    cached = _fetch_cache_get(cache_key)
-    if cached is not None and (not free_only or cached.auth == "anon"):
-        usage.log_event({
-            "tool": "web_fetch", "url": _loggable_url(url), "backend": cached.provider,
-            "auth": cached.auth, "chars": len(cached.content), "cache_hit": True, "attempts": [],
-            "elapsed_ms": int((time.monotonic() - started) * 1000),
-        })
+    cached = _fetch_cache_get(cache_key, trace=trace)
+    if cached is not None and trace.free_only and cached.auth != "anon":
+        trace.miss = "incompatible"
+        cached = None
+    # A free batch normally does not name a backend. Never copy to a new key or refresh the TTL.
+    if cached is None and explicit and can_anonymous(explicit):
+        generic = _fetch_cache_get((settings.revision, "", url), trace=trace)
+        if generic is not None:
+            if generic.auth != "anon" or generic.url != url or not generic.content:
+                trace.miss = "incompatible"
+            elif generic.provider != explicit:
+                trace.miss = "provider_mismatch"
+            else:
+                cached = generic
+    if cached is not None:
+        trace.level = "memory"
         prefix = f"抓取后端: {cached.provider}（缓存命中，零额外 HTTP 请求，{settings.FETCH_CACHE_TTL} 秒内有效）\n\n"
         return _FetchedPage(prefix, cached)
 
+    github = github_targets(url)
+    direct_plan = None if explicit else github
+
     async def download():
-        return await _download_page(url, explicit, deadline, chain, cache_key, target, started)
+        if time.monotonic() >= deadline:
+            trace.miss = "deadline"
+            return "已到总时限，该项未发出请求。"
+        chain = [(explicit, trace.free_only)] if explicit else fetch_chain()
+        return await _download_page(url, explicit, deadline, chain, cache_key, target, direct_plan, trace)
+
+    if not settings.FETCH_CACHE_TTL:
+        trace.miss = "disabled"
+        return await download()
+
+    # Record only a reason we can observe. A different process's hashed key is opaque.
+    if trace.miss == "not_cached":
+        if settings.revision != config.get_live_settings().revision or (
+            explicit and not can_anonymous(explicit)
+        ):
+            trace.miss = "incompatible"
+        elif target.query:
+            trace.miss = "query"
+        elif github and explicit:
+            trace.miss = "github_direct"
+        elif not direct_plan and target.fragment:
+            trace.miss = "fragment"
+        elif not settings.SHARED_CACHE:
+            trace.miss = "shared_off"
+        elif direct_plan and direct_plan[3] and config.github_token():
+            trace.miss = "incompatible"
+
+    # Only generic, anonymous, completed documents may cross the process boundary.
+    # GitHub has its own file cache and performs line selection after verification.
+    eligible = settings.SHARED_CACHE and not (target.query or target.fragment or github)
+    disk_key = shared.disk_identity("page", "", url) if eligible else None
 
     def encode(page):
         if (isinstance(page, _FetchedPage) and page.result.auth == "anon" and page.result.url == url
-                and not target.fragment and page.result.provider != "github"):
+                and page.result.provider != "github"):
             return asdict(page.result)
         return None
 
     def decode(data):
         result = FetchResult(**data)
-        if (result.provider not in FETCH_PROVIDERS or result.auth != "anon" or target.fragment
+        if (result.provider not in FETCH_PROVIDERS or result.auth != "anon"
                 or result.url != url or not isinstance(result.content, str) or not result.content
                 or not isinstance(result.title, str) or len(result.content) > settings.FETCH_CACHE_MAX_CHARS):
             raise ValueError()
         return _FetchedPage(f"抓取后端: {result.provider}（共享缓存命中，匿名）\n\n", result)
 
-    key = shared.identity("page", explicit, url, free_only)
+    if explicit:
+        # A miss must leave the generic owner's lease, result and expiration intact.
+        if disk_key and can_anonymous(explicit):
+            page = await shared.lookup(disk_key, decode)
+            if page is not None:
+                if page.result.provider == explicit:
+                    trace.level = "shared"
+                    return page
+                trace.miss = "provider_mismatch"
+        return await download()
 
     async def resolve():
-        if not settings.SHARED_CACHE or target.query or target.fragment or github_targets(url):
+        if disk_key is None:
             return await download(), False
-        # A completed anonymous page can cross free/auto modes. Keep free_only
-        # on the in-flight key above: auto work may still fall back to an account.
-        disk_key = shared.disk_identity("page", explicit, url)
         return await shared.cached(disk_key, download, deadline, settings.FETCH_CACHE_TTL, encode, decode)
 
-    if explicit or not settings.FETCH_CACHE_TTL:
-        return await download()
+    # Keep account-capable work separate even when anonymous disk keys match.
+    key = shared.identity("page", explicit, url, trace.free_only)
     try:
         (page, from_disk), joined = await shared.once(key, resolve, deadline)
     except asyncio.TimeoutError:
+        trace.miss = "deadline"
         return "等待同一网址超时。"
-    if from_disk or joined:
-        result = page.result if isinstance(page, _FetchedPage) else None
-        usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "cache_hit": bool(result),
-                         "merged": joined, "backend": result.provider if result else "",
-                         "auth": result.auth if result else "", "attempts": [],
-                         "chars": len(result.content) if result else 0,
-                         "elapsed_ms": int((time.monotonic() - started) * 1000)})
+    if joined:
+        trace.level = "merged"
+    elif from_disk:
+        trace.level = "shared"
     return page
 
 
-async def _download_page(url, explicit, deadline, chain, cache_key, target, started):
+async def _download_page(url, explicit, deadline, chain, cache_key, target, direct_plan, trace):
     settings = config.get_settings()
-    attempts: list[dict] = []
-    direct_plan = None if explicit else github_targets(url)
+    attempts = trace.attempts
     if direct_plan:
         direct_error = "GitHub 直取未获得有效内容"
         try:
@@ -1403,10 +1498,7 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
         except ProviderError:
             direct = None
         if direct is not None:
-            usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "github",
-                             "auth": direct.auth, "cache_hit": bool(source), "chars": len(direct.content),
-                             "attempts": attempts, "merged": source == "合并",
-                             "elapsed_ms": int((time.monotonic() - started) * 1000)})
+            trace.level = {"内存": "memory", "共享": "shared", "合并": "merged"}.get(source, "none")
             method = "Token" if direct.auth == "key" else "匿名"
             if source:
                 return _FetchedPage(f"抓取后端: github（{source}缓存命中，{method}）\n\n", direct, notice)
@@ -1416,9 +1508,6 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
             attempts.append({"p": "github", "auth": "anon", "ok": False, "err": direct_error,
                              "ms": int((time.monotonic() - direct_started) * 1000)})
         if terminal := github_fetch.terminal_message(attempts):
-            usage.log_event({"tool": "web_fetch", "url": _loggable_url(url), "backend": "",
-                             "auth": "", "cache_hit": False, "chars": 0, "attempts": attempts,
-                             "elapsed_ms": int((time.monotonic() - started) * 1000)})
             return terminal + "，已停止抓取。"
 
     failures: list[str] = []
@@ -1501,16 +1590,6 @@ async def _download_page(url, explicit, deadline, chain, cache_key, target, star
         # 正文过短：可能是反爬页、登录墙或空壳。换一家比一比。
         short = short or label
 
-    usage.log_event({
-        "tool": "web_fetch",
-        "url": _loggable_url(url),
-        "backend": best.provider if best else "",
-        "auth": best.auth if best else "",
-        "chars": len(best.content) if best else 0,
-        "cache_hit": False,
-        "attempts": attempts,
-        "elapsed_ms": int((time.monotonic() - started) * 1000),
-    })
     if best is None:
         if not chain:
             return "没有可用的抓取后端。"
@@ -1582,6 +1661,9 @@ async def web_fetch_batch(
                 reason = ("deadline" if "超时" in result or "时限" in result
                           else "internal" if result.startswith("抓取失败（") else "rejected")
                 usage.log_event({"tool": "web_fetch", "backend": "", "attempts": [],
+                                 "explicit": isinstance(provider, str) and bool(provider.strip()),
+                                 "continued": False, "free_only": anonymous, "cache_hit": False,
+                                 "cache_level": "none", "cache_miss_reason": reason,
                                  "failure": reason, "elapsed_ms": max(0, int((time.monotonic() - started) * 1000) - queued)})
             return result
 
@@ -1615,8 +1697,6 @@ def _render_batch(header: str, urls: list[str], pages: dict[str, _FetchedPage | 
     limit = initial
     while limit >= 16:
         lines = [header, _untrusted_notice()]
-        if limit < initial:
-            lines.append("已按整批响应预算缩短展示，可用 web_fetch 逐页读取。")
         for i, url in enumerate(urls, 1):
             if i != first[url]:
                 lines.append(f"第 {i} 项同第 {first[url]} 项，未重复请求。")
@@ -1628,7 +1708,7 @@ def _render_batch(header: str, urls: list[str], pages: dict[str, _FetchedPage | 
                 compact = limit < initial
                 prefix = page.prefix.splitlines()[0] + "\n" if compact else page.prefix
                 if compact and not budget.fits(header + prefix + _fetch_evidence(page, "", True)):
-                    body = "抓取成功，引用超出展示预算，可用 web_fetch 单独读取。"
+                    body = "引用超出预算，请用 web_fetch(url) 单独读取。"
                 else:
                     if url not in renderers:
                         renderers[url] = prepare_document(page.result.content, 0, focus)
@@ -1636,11 +1716,22 @@ def _render_batch(header: str, urls: list[str], pages: dict[str, _FetchedPage | 
             lines.append(f"### 第 {i} 项\n{body}")
         text = "\n\n".join(lines)
         if budget.fits(text):
+            if limit < initial or any(
+                isinstance(p, _FetchedPage) and len(p.result.content) > limit for p in pages.values()
+            ):
+                # Reserve space for complete citations and offsets before adding a hint.
+                for hint in (
+                    "用 web_fetch(url) 续读。原批次未点名时省略 provider 可复用缓存，强制匿名传 free_only=true。",
+                    "匿名续读用 web_fetch(url, free_only=true)。",
+                ):
+                    candidate = "\n\n".join([*lines[:2], hint, *lines[2:]])
+                    if budget.fits(candidate):
+                        return candidate
             return text
         limit //= 2
     # 即使 URL 本身超过了整个预算，仍给出每项的成功状态和实际预占次数。
     flags = ["失败" if isinstance(pages[u], str) else "成功" for u in urls]
-    text = header + "\n按输入顺序：" + "、".join(flags) + "。预算有限，可用 web_fetch 逐页读取。"
+    text = header + "\n按输入顺序：" + "、".join(flags) + "。匿名用 web_fetch(url, free_only=true)。"
     # 所有标题与说明加起来可能已超限。保留各项状态，再尽量放入前几页的完整引用。
     for url, render in renderers.items():
         page = pages[url]
@@ -1664,7 +1755,7 @@ def _limits_text() -> str:
     return "；".join(parts) or "未设置"
 
 
-def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
+def status_text(usage_days: int | None = 0, *, runtime=None, token_info: str | None = None) -> str:
     settings = config.get_settings()
     summary, details = runtime or runtime_info.describe()
     lines = [f"## 聚合搜索状态（v{__version__}）", redact(summary), *map(redact, details), ""]
@@ -1804,10 +1895,9 @@ def status_text(usage_days: int | None = 0, *, runtime=None) -> str:
                  f"匿名跨进程缓存{'已开启' if settings.SHARED_CACHE else '已关闭'}，"
                  f"用量日志{'已关闭' if not settings.USAGE_LOG else '含详情' if settings.USAGE_LOG_DETAILS else '仅统计'}。")
     lines.append(f"- 单页展示 {settings.FETCH_MAX_CHARS} 字符；单文档缓存 {settings.FETCH_CACHE_MAX_CHARS} 字符；共享摘录预算 {settings.SEARCH_EXCERPT_MAX_CHARS} 字符")
-    output_limit = f"- MCP 工具的完整返回文本上限 {settings.SEARCH_RESPONSE_MAX_BYTES} 字节"
-    if settings.SEARCH_RESPONSE_MAX_TOKENS:
-        output_limit += f"，同时限制 {settings.SEARCH_RESPONSE_MAX_TOKENS} tokens（o200k_base，不可用时按字节保守限制）"
-    lines.append(output_limit + "。")
+    if token_info is None:
+        token_info = tokenizer_status(settings.SEARCH_RESPONSE_MAX_BYTES, settings.SEARCH_RESPONSE_MAX_TOKENS)
+    lines.append("- MCP 工具" + token_info)
     lines.append("")
     lines.append("### 使用记录")
     if not settings.USAGE_LOG:
@@ -1832,17 +1922,24 @@ async def web_status(usage_days: int | None = None) -> str:
         usage_days: 大于 0 时附带近 N 天的使用记录汇总（各家调用次数、成功率、耗时、动用 key 的比例）
     """
     runtime = runtime_info.describe()
-    text = status_text(usage_days, runtime=runtime)
     settings = config.get_settings()
     budget = ResponseBudget(settings.SEARCH_RESPONSE_MAX_BYTES, settings.SEARCH_RESPONSE_MAX_TOKENS)
+    # First load may hash and parse a large vocabulary. Keep it off the stdio event loop.
+    info = await asyncio.to_thread(tokenizer_status, budget.max_bytes, budget.max_tokens)
+    text = status_text(usage_days, runtime=runtime, token_info=info)
     if budget.fits(text):
         return text
     # 保留账号策略，按整行精简。CLI status 仍可查看完整诊断。
     policy = "已启用" if config.force_anonymous() else "未启用"
     token_policy = github_budget.token_status(bool(settings.GITHUB_TOKEN), bool(config.github_token()))
-    short = (f"## 聚合搜索状态（v{__version__}）\n{redact(runtime[0])}\n"
-             f"SEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。\n{token_policy}。已按预算精简。")
+    core = (f"SEARCH_NO_ACCOUNT_KEYS {policy}，默认 {settings.SEARCH_MODE}。\n"
+            f"{token_policy}。已按预算精简。\n{info}")
+    short = f"## 聚合搜索状态（v{__version__}）\n{redact(runtime[0])}\n{core}"
+    if not budget.fits(short):
+        short = f"## 聚合搜索状态（v{__version__}）\n{core}"
     for line in text.splitlines()[2:]:
+        if line == "- MCP 工具" + info:
+            continue
         if not budget.fits(short + "\n" + line):
             break
         short += "\n" + line

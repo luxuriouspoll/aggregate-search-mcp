@@ -149,8 +149,57 @@ def _reason(call):
     return "upstream" if call.get("sent", True) else "skipped"
 
 
+_FETCH_FLAGS = ("explicit", "free_only", "continued")
+_CACHE_LEVELS = ("memory", "shared", "merged")
+_MISS_REASONS = (
+    "not_cached", "disabled", "expired", "shared_off", "query", "fragment", "incompatible",
+    "provider_mismatch", "github_direct", "rejected", "deadline", "internal",
+)
+
+
+def _fetch_metrics(events):
+    """Count each unique batch page once. Never echo a stored diagnostic as a label."""
+    flags, hits, misses = Counter(), Counter(), Counter()
+    pages = 0
+    for event in events:
+        if event.get("tool") != "web_fetch":
+            continue
+        pages += 1
+        for name in _FETCH_FLAGS:
+            if event.get(name) is True:
+                flags[name] += 1
+        if event.get("cache_hit") is True:
+            level = event.get("cache_level")
+            hits[level if level in _CACHE_LEVELS else "unknown"] += 1
+        else:
+            reason = event.get("cache_miss_reason")
+            misses[reason if reason in _MISS_REASONS else "unknown"] += 1
+    return {"pages": pages, **{k: flags[k] for k in _FETCH_FLAGS},
+            "cache_levels": dict(hits), "miss_reasons": dict(misses)}
+
+
+def _fetch_summary(stats):
+    def counts(entries):
+        return "、".join(f"{k} {v}" for k, v in sorted(entries.items())) or "无"
+
+    return [
+        f"抓取 {stats['pages']} 页，点名后端 {stats['explicit']}，强制匿名 {stats['free_only']}，"
+        f"分段续读 {stats['continued']}",
+        "缓存命中层级 " + counts(stats["cache_levels"]),
+        "未命中原因 " + counts(stats["miss_reasons"]),
+    ]
+
+
 def _event(event, details):
     event = dict(event, client=_client())
+    if event.get("tool") == "web_fetch":
+        for key in _FETCH_FLAGS:
+            if type(event.get(key)) is not bool:
+                event.pop(key, None)
+        if event.get("cache_level") not in (*_CACHE_LEVELS, "none"):
+            event.pop("cache_level", None)
+        if event.get("cache_hit") or event.get("cache_miss_reason") not in _MISS_REASONS:
+            event.pop("cache_miss_reason", None)
     if (item := _BATCH.get()) is not None:
         event.update(batch_id=item["batch_id"], queue_ms=item["queue_ms"])
         item["logged"] = True
@@ -302,6 +351,9 @@ def summarize(days: int = 7, recent: int = 10) -> str:
             "",
         ]
 
+        lines.extend("- " + item for item in _fetch_summary(_fetch_metrics(fetches)))
+        lines.append("")
+
     if searches and recent > 0 and config.get_settings().USAGE_LOG_DETAILS:
         from .providers.base import redact
 
@@ -374,7 +426,8 @@ def report(days=7):
     failures, batches, totals = Counter(), Counter(), Counter()
     from . import github_budget
     github = Counter()
-    for event in read_events(days):
+    events = read_events(days)
+    for event in events:
         client = event.get("client")
         client = client if client in (*_CLIENTS, "cli", "other") else "unknown"
         row = clients[client]
@@ -447,16 +500,19 @@ def report(days=7):
     if github["pages"]:
         github["cache_hit_pct"] = round(100 * github["cache_hits"] / github["pages"], 1)
     return {"days": max(days, 1), "totals": dict(totals), "clients": dict(clients),
-            "github": {**github, **github_budget.snapshot()},
+            "github": {**github, **github_budget.snapshot()}, "fetch": _fetch_metrics(events),
             "providers": dict(providers), "batches": dict(batches), "failures": dict(failures)}
 
 
 def format_report(data, sections):
     lines = [f"近 {data['days']} 天 · 抓取按网址计数，失败分类包含已回退和跳过的尝试"]
     labels = {"clients": "客户端", "providers": "厂商", "failures": "失败与跳过", "batches": "批次",
-              "github": "GitHub 直取与 API（匿名额度为当前估计）"}
+              "github": "GitHub 直取与 API（匿名额度为当前估计）", "fetch": "抓取与缓存"}
     for key in sections:
         lines.append(f"\n[{labels[key]}]")
+        if key == "fetch":
+            lines.extend(_fetch_summary(data["fetch"]))
+            continue
         if key == "github":
             from .github_budget import token_status
             g = data[key]

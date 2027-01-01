@@ -8,7 +8,7 @@
     aggregate-search managed        可选的独立版本预检、升级、回滚和 stdio 启动
     aggregate-search reset-cooldown 厂商 [--apply]  预览或清除该厂商的本地账号冷却
     aggregate-search search 关键词   直接搜一次（--mode / --region / --providers / --time-range / --domains / --exclude-domains / --exa-search-type）
-    aggregate-search fetch URL      抓取网页正文
+    aggregate-search fetch URL      抓取网页正文（--start-index / --focus / --free-only）
     aggregate-search fetch-batch URL ...   并发抓取 1 至 8 个网址（--provider / --focus / --free-only）
     aggregate-search check          发出真实请求，检查启用的搜索通道
     aggregate-search usage [天数]    查看本地使用记录汇总
@@ -184,13 +184,14 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_fetch(url: str, backend: str, start_index: int = 0, focus: str = "") -> int:
+def cmd_fetch(url: str, backend: str, start_index: int = 0, focus: str = "", free_only: bool = False) -> int:
     from .server import web_fetch
 
     if start_index < 0:
         print("--start-index 必须是非负整数。", file=sys.stderr)
         return 2
-    print(asyncio.run(_run_once(web_fetch(url, backend, start_index=start_index, focus=focus))))
+    call = web_fetch(url, backend, start_index=start_index, focus=focus, free_only=free_only)
+    print(asyncio.run(_run_once(call)))
     return 0
 
 
@@ -359,6 +360,7 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
     p.add_argument("url")
     p.add_argument("backend", nargs="?", default="", help="可选，指定抓取后端")
     p.add_argument("--start-index", type=int, default=0, help="从原文字符位置续读，默认 0")
+    p.add_argument("--free-only", action="store_true", help="本次抓取只走匿名通道")
     p.add_argument("--focus", default="", help="按关键词筛选相关段落")
 
     p = sub.add_parser("fetch-batch", help="并发抓取 1 至 8 个网址，共享总时限和账号调用上限")
@@ -373,6 +375,7 @@ def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
     p = sub.add_parser("usage", help="查看本地使用记录汇总")
     p.add_argument("days", nargs="?", type=int, default=7, help="统计最近几天，默认 7")
     for name, label in (("clients", "客户端"), ("providers", "厂商"), ("batches", "批次"),
+                        ("fetch", "抓取缓存层级、未命中原因及匿名续读统计"),
                         ("github", "GitHub 直取、重试与匿名 API 额度"),
                         ("failures", "失败及跳过原因")):
         p.add_argument("--" + name, dest="sections", action="append_const", const=name, help="查看" + label)
@@ -423,7 +426,7 @@ def main(argv: list[str] | None = None) -> None:
     elif command == "search":
         code = cmd_search(args)
     elif command == "fetch":
-        code = cmd_fetch(args.url, args.backend, args.start_index, args.focus)
+        code = cmd_fetch(args.url, args.backend, args.start_index, args.focus, args.free_only)
     elif command == "fetch-batch":
         from .server import web_fetch_batch
         if len(args.urls) > 8:

@@ -11,12 +11,12 @@ The MCP server searches the web, groups results by page and retrieves the origin
 
 ## Install and verify
 
-**[v0.6.6](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.6) is the published release.** The installation commands use that tag. Version 0.6.6 adds optional GitHub REST authentication and pull request support. The default transport remains stdio.
+**[v0.6.7](https://github.com/luxuriouspoll/aggregate-search-mcp/releases/tag/v0.6.7) is the latest release.** Reconnect your MCP client after upgrading to refresh the `free_only` argument for single-page reads. The default transport remains stdio.
 
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.6** from its Git tag.
+Use Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/). Install **v0.6.7** from its Git tag.
 
 ```sh
-uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.6'
+uv tool install 'git+https://github.com/luxuriouspoll/aggregate-search-mcp@v0.6.7'
 ```
 
 For development, run `python scripts/init_dev.py` in a separate checkout, create a project virtual environment, then install with `uv pip install --python .venv -e .`. Use the executable inside that environment. This marked checkout uses its own `.aggregate-search/` directory, blocks account keys and leaves the global tool alone. Version 0.6.1 adds `psutil` to `mcp` and `httpx[socks]`. See [optional token counting](#optional-token-counting) for the `tokens` extra.
@@ -25,7 +25,7 @@ From 0.6.1, use `aggregate-search instances --json` to check registered services
 
 With a separate, unmarked 0.6.2 installation and uv, use `aggregate-search managed check 0.6.0` to inspect a published wheel. `managed upgrade VERSION` verifies the digest, installs into a fresh environment and runs offline tests before switching. Only clients explicitly configured with `managed run` (stdio) follow this selection after reconnecting. Use `managed status` to see both versions and `managed rollback` to revalidate and switch back. The first install has no rollback target. Settings, usage data and existing installs stay in place. For a version without a GitHub Release, pass `--wheel PATH --sha256 HEX` from a trusted build. See the [upgrade guide](docs/upgrade.md).
 
-Version 0.6.6 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.6` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
+Version 0.6.7 supports 21 providers and four tools. After upgrading, check that `aggregate-search --version` reports `0.6.7` and the client lists `web_search`, `web_fetch`, `web_fetch_batch` and `web_status`.
 
 To replace an existing uv tool, stop its MCP processes first, especially on Windows. Add `--force --reinstall` after `uv tool install` in the chosen command. Keep the existing client entry, configuration and quota database. A client running a pinned `uvx` command will continue using that build until you change the entry.
 
@@ -119,7 +119,7 @@ The default `FREE_PROVIDERS` list is `keenable,parallel,anysearch`. If TinyFish 
 
 ## Read original pages
 
-`web_fetch(url, provider, start_index, focus)` requires only a URL. Choose a single backend with `provider` or let the server try `WEB_FETCH_PROVIDER` preferences, anonymous Parallel and Keenable, then eligible account backends. The default `FETCH_KEYED_FALLBACKS=2` counts failed automatic account backends. Explicit and preferred backends are exempt. To force anonymous single-page fetches, set `SEARCH_MODE=free` or `SEARCH_NO_ACCOUNT_KEYS=true` on the server. A previous search with `--mode free` has no effect on a later fetch. Naming a backend such as Tavily may use its configured key.
+`web_fetch(url, provider, start_index, focus, free_only)` requires only a URL. Choose a single backend with `provider` or let the server try `WEB_FETCH_PROVIDER` preferences, anonymous Parallel and Keenable, then eligible account backends. The default `FETCH_KEYED_FALLBACKS=2` counts failed automatic account backends. Explicit and preferred backends are exempt. For one anonymous request, pass `free_only=true` or use `fetch --free-only`. To limit all fetches, set `SEARCH_MODE=free` or `SEARCH_NO_ACCOUNT_KEYS=true` on the server. A previous search with `--mode free` has no effect on a later fetch. Naming a backend such as Tavily may use its configured key.
 
 ```sh
 aggregate-search fetch 'https://github.com/modelcontextprotocol/modelcontextprotocol' --focus stdio
@@ -129,6 +129,13 @@ aggregate-search fetch-batch 'https://docs.python.org/3/library/asyncio.html' 'h
 - For **GitHub repository homepages** over HTTPS (including a trailing `.git`), the server first tries the README from `raw.githubusercontent.com` at `HEAD` unless you specify a backend. Public raw files and blob links can be read directly with line anchors. Public issues and releases use the GitHub API anonymously by default. The original citation is retained and direct reads reject redirects. A failed direct read can fall back to the usual fetch chain. For line links the server flags an unverified fallback and leaves it out of both caches.
 - On **long pages**, use `focus` to find relevant passages, including numbers and versions. For sequential reading, omit `focus` and pass the returned character offset as `start_index` or `--start-index`. A compatible in-process cache hit avoids another HTTP request. Defaults are 300 seconds, 64 documents, 100,000 characters per document and 4 million characters in total.
 - For **batch reads**, pass 1–8 URLs in the `urls` list to `web_fetch_batch`. The server reads each distinct URL once and reports results in input order. `provider` and `focus` apply to all pages. By default a batch starts with up to 3 requests and adjusts to a maximum of 5 (2 per host). Pages share a deadline, with time reserved for queued hosts. The default limit of 2 account reservations covers explicit backends and retries. A tighter limit takes effect for new reservations as soon as the server reloads it. Set `FETCH_BATCH_CONCURRENCY` (1–8) and `FETCH_BATCH_KEYED_LIMIT` to adjust them. A limit of 0 or `free_only=true` forces anonymous reads. Continue individual pages with `web_fetch`.
+
+### Changes in 0.6.7
+
+- Use `aggregate-search fetch https://docs.python.org/3/library/asyncio-task.html --start-index 20000 --free-only` for an anonymous continuation. Pass the actual offset returned by the previous page. The optional boolean defaults to `false`. A forced anonymous read never sends an account key or GitHub token and cannot consume a cached or in-flight account response.
+- A named backend first checks its own cache, then looks for a completed anonymous result for the exact URL and backend in memory or the eligible shared cache. A hit does not extend the deadline or send a request. On a miss the original authentication rules apply. Ordinary pages with query strings or fragments stay out of the shared cache. GitHub direct reads use a separate cache.
+- The proxy environment remains part of the cache scope. Equivalent `NO_PROXY` lists share entries after trimming whitespace and dropping empty and duplicate items. Host rules, credentials and ports stay distinct.
+- After registering a service, more than 16 records trigger a background check of up to 64 entries. Only confirmed stale registrations are removed. Unverifiable records and running processes are left alone.
 
 ### Changes in 0.6.6
 
@@ -150,15 +157,15 @@ For nested paths, Contents recovery is limited to HEAD, main, master, version-li
 
 Different line ranges reuse the verified file. Default lifetimes are 10 minutes for branches, 1 hour for version tags, 24 hours for full commit hashes and 5 minutes for Issue and Release pages. Cross-process content reuse requires `SHARED_CACHE=true`. Use `aggregate-search usage 7 --github --json` to inspect diagnostics locally without querying GitHub.
 
-## Usage and privacy in 0.6.4
+## Usage and privacy
 
-Run `aggregate-search usage 7 --clients --providers --batches --failures` or use `--json` for aggregate data. By default new events omit queries, URLs and raw errors. Existing files remain unchanged. `USAGE_LOG_DETAILS=true` opts into detailed local history.
+Run `aggregate-search usage 7 --clients --providers --batches --failures` or use `--json` for aggregate data. In 0.6.7, `aggregate-search usage 7 --fetch --json` reports completed page counts, cache levels (`memory`, `shared`, `merged`), miss reasons and counts for explicit backends, anonymous-only requests and positive offsets. Unknown historical labels use `unknown`. These diagnostics use booleans and fixed categories only. By default new events omit queries, URLs and raw errors. Existing files remain unchanged. `USAGE_LOG_DETAILS=true` opts into detailed local history.
 
 Concurrent matching requests can share work. `SHARED_CACHE=true` also enables a local SQLite cache of eligible anonymous results and public page text across processes. It is off by default. Search entries expire after `SEARCH_CACHE_TTL=60` seconds and pages follow `FETCH_CACHE_TTL`. Expired entries are removed on subsequent access. Account responses, pages with URL queries and most fragments are excluded. Matching GitHub line anchors are allowed. When the system proxy is enabled, the cache key includes the proxy environment. Cache files may contain sensitive text even if logging is off.
 
 ## Configuration, traffic and quotas
 
-When continuing a batch result, pass the same URL and provider selection. Single and batch reads share the latest cached document. Anonymous requests cannot use a keyed document. The batch's `free_only` setting does not apply to a later single-page request after cache expiry.
+When continuing a batch result, pass the same URL and provider selection. Single and batch reads share the latest cached document. Anonymous requests cannot use a keyed document. Pass `free_only=true` again for an anonymous read, including after cache expiry. Keep `provider` omitted if the batch omitted it. An explicit backend may reuse an unexpired anonymous page with the exact same URL and backend.
 
 Run `aggregate-search path` to locate the private directory (default `~/.aggregate-search`). Nonempty process variables, including MCP client settings, override `.env`. For each provider, the server checks the process environment, `.env` and `keys.json` in order and uses the first source containing keys. Singular and plural aliases merge and deduplicate within that layer only. Use a comma-separated list in the plural variable for rotation. Keep keys out of commands, prompts and version control.
 
@@ -196,7 +203,9 @@ uv run --no-project --with 'tiktoken>=0.9,<1' python -c "import tiktoken; tiktok
 
 In an active virtual environment, use `python -m pip install '.[tokens]'` and run the same `python -c` command there. The first vocabulary download needs network access. To share a persistent cache, set `TIKTOKEN_CACHE_DIR` in the process environment for both commands and the MCP server. The server also recognizes `DATA_GYM_CACHE_DIR` and otherwise uses the temporary directory's `data-gym-cache` folder. Putting these variables only in the application's `.env` has no effect.
 
-Set `SEARCH_RESPONSE_MAX_TOKENS=8192` in the application `.env` and restart after installing or warming the cache. Positive limits have a minimum of 512. The byte limit still applies. The server never downloads a missing vocabulary. If the tokenizer or a verified cache is unavailable, the server conservatively counts each UTF-8 byte as one token. Other model tokenizers can differ.
+Choose a persistent, private directory outside the checkout for `TIKTOKEN_CACHE_DIR`, such as `$HOME/.aggregate-search/tiktoken-cache`. Provide its absolute path to the prewarm command and the MCP process before starting either. Restart the service if you change its environment.
+
+Set `SEARCH_RESPONSE_MAX_TOKENS=8192` in the application's private configuration. Positive limits have a minimum of 512. In 0.6.7, `web_status` and CLI `status` show the loaded tiktoken version and exact `o200k_base` counting or a warning with the effective UTF-8 byte limit. With no usable encoder, that limit is the smaller of the byte and token settings. The server does not prewarm a vocabulary over the network. Restoring the verified file in the same directory lets the next status check or long response retry automatically. A working in-memory encoder remains usable. A zero token limit disables the check and only the byte limit applies.
 
 ## Offline evaluation
 

@@ -464,9 +464,11 @@ asyncio.run(main())
             "PATH", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
         env.update(AGGREGATE_SEARCH_PROFILE="isolated", AGGREGATE_SEARCH_HOME=str(self.home),
                    SHARED_CACHE="true", SEARCH_NO_ACCOUNT_KEYS="true", USAGE_LOG="false")
-        env['SEARCH_MODE']='free'
+        env.update(SEARCH_MODE="free", USE_SYSTEM_PROXY="true")
+        rules = {"one": "example.org,localhost", "two": " localhost , ,example.org,localhost "}
         processes = [subprocess.Popen([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, str(root), tag],
-                                      env=env, cwd=self.home, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                      env={**env, "NO_PROXY": rules[tag]}, cwd=self.home,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for tag in ("one", "two")]
         try:
             results = []
@@ -481,3 +483,50 @@ asyncio.run(main())
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+    def test_proxy_scope_preserves_rules_and_proxy_credentials(self):
+        def keys(env):
+            # Using a plain dict also exercises POSIX case collisions on Windows.
+            with patch.object(os, "environ", env), config.use_settings(USE_SYSTEM_PROXY=True):
+                return (shared.identity("page", "doc"),
+                        *(shared.disk_identity(kind, "doc") for kind in ("page", "round", "github")))
+
+        base = {"HTTPS_PROXY": "http://user-a@proxy.invalid:8001",
+                "ALL_PROXY": "socks5://proxy.invalid:9000",
+                "NO_PROXY": "localhost, .example.org,example.net:8443,::1"}
+        equivalent = {name.lower(): value for name, value in base.items()}
+        equivalent["no_proxy"] = " ::1,,example.net:8443 ,localhost,localhost,.example.org, "
+        original = keys(base)
+        self.assertEqual(keys(equivalent), original)
+        self.assertEqual(keys({**base, "NO_PROXY": " , , "}), keys({**base, "NO_PROXY": ""}))
+        for updates in ({"NO_PROXY": "localhost,example.org,example.net:8443,::1"},
+                        {"NO_PROXY": "localhost,.example.org,example.net:8444,::1"},
+                        {"NO_PROXY": "*"}, {"NO_PROXY": "localhost,::1"},
+                        {"HTTPS_PROXY": "http://user-b@proxy.invalid:8001"},
+                        {"ALL_PROXY": "socks5://proxy.invalid:9001"}):
+            with self.subTest(fields=list(updates)):
+                self.assertTrue(all(a != b for a, b in zip(original, keys({**base, **updates}))))
+        # Lowercase overrides uppercase when both exist. Sorting a bag of values
+        # without preserving which proxy wins would share two different routes.
+        self.assertNotEqual(keys({"https_proxy": "a", "HTTPS_PROXY": "b"}),
+                            keys({"https_proxy": "b", "HTTPS_PROXY": "a"}))
+        self.assertNotEqual(keys({"HTTP_PROXY": "a"}), keys({"HTTP_PROXY": "a", "REQUEST_METHOD": "GET"}))
+
+    async def test_equivalent_no_proxy_shares_disk_but_different_rules_miss(self):
+        url = "https://example.org/anon"
+        calls = []
+
+        async def download(name, target, anonymous):
+            calls.append(name)
+            return FetchResult(name, target, content="public document " * 50, auth="anon")
+
+        with (config.use_settings(SHARED_CACHE=True, USE_SYSTEM_PROXY=True, USAGE_LOG=False),
+              patch.object(server, "run_fetch", download)):
+            for value, hit in (("a.example,b.example", False),
+                               (" b.example ,a.example, ,b.example ", True),
+                               (".a.example,b.example", False)):
+                with patch.dict(os.environ, NO_PROXY=value):
+                    server._fetch_cache_clear()
+                    reply = await server.web_fetch(url, free_only=True)
+                    self.assertEqual("共享缓存命中" in reply, hit)
+            self.assertEqual(calls, ["parallel", "parallel"])
